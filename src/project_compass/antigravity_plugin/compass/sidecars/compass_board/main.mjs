@@ -148,7 +148,7 @@ function spawnBackendChild() {
       backendPromise = null;
       killChild(child);
       reject(new Error(`Compass sidecar backend startup timeout. ${errChunks.join('')}`));
-    }, 10000);
+    }, 25000);
 
     child.stdout.on('data', (chunk) => {
       if (settled) return;
@@ -295,7 +295,7 @@ function forwardToBackend(method, pathAndQuery, bodyObj = null, { forceReloadChe
         path: pathAndQuery,
         method,
         headers,
-        timeout: 15000,
+        timeout: 25000,
       },
       (resp) => {
         const chunks = [];
@@ -343,7 +343,7 @@ for (const pagePath of ['/', '/index.html']) {
       return new Response(html, { contentType: 'text/html; charset=utf-8', status: resp.status });
     } catch (err) {
       return new Response(
-        `<!doctype html><html lang="zh-CN"><body><main style="padding:16px;font-family:sans-serif"><h2>Compass 副栏启动失败</h2><p>${escapeHtml(err?.message || err)}</p></main></body></html>`,
+        `<!doctype html><html lang="zh-CN"><body><main style="padding:16px;font-family:sans-serif;line-height:1.6"><h2>Compass 副栏启动失败</h2><p style="color:#555">本地服务启动较慢或尚未就绪，可点击下方按钮重试；若仍失败请查看最近会话日志是否过大。</p><p style="color:#888;font-size:13px">${escapeHtml(err?.message || err)}</p><button type="button" onclick="location.reload()" style="margin-top:8px;padding:6px 14px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;cursor:pointer;font-size:14px">重试启动</button></main></body></html>`,
         { contentType: 'text/html; charset=utf-8', status: 503 },
       );
     }

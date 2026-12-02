@@ -1,0 +1,137 @@
+{
+  "format": "project-compass-eval-corpus",
+  "version": 1,
+  "name": "conflict-micro",
+  "meta": {
+    "purpose": "最小多立场冲突微语料：确保 L1/L2 冲突检查非空洞通过（>=3 组真实冲突）",
+    "synthetic": true
+  },
+  "events": [
+    {
+      "id": "cm-ev-01",
+      "session_id": "session-member-a",
+      "author": "member-a",
+      "kind": "user_message",
+      "content": "存储方案决定：采用纯本地 JSON 文件账本，不引入外部数据库。",
+      "observed_at": "2026-11-20T09:00:00+00:00",
+      "metadata": {
+        "member_id": "member-a",
+        "role": "user",
+        "source_ref": "conflict-micro/session-a.md",
+        "facts": [
+          {
+            "kind": "decision",
+            "subject_key": "arch.storage",
+            "value": "采用纯本地 JSON 文件账本，不引入外部数据库",
+            "quote": "采用纯本地 JSON 文件账本，不引入外部数据库"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cm-ev-02",
+      "session_id": "session-member-b",
+      "author": "member-b",
+      "kind": "user_message",
+      "content": "存储方案意见：采用 SQLite WAL 单库替代 JSON 账本以降低并发写锁开销。",
+      "observed_at": "2026-11-20T09:10:00+00:00",
+      "metadata": {
+        "member_id": "member-b",
+        "role": "user",
+        "source_ref": "conflict-micro/session-b.md",
+        "facts": [
+          {
+            "kind": "decision",
+            "subject_key": "arch.storage",
+            "value": "采用 SQLite WAL 单库替代 JSON 账本",
+            "quote": "采用 SQLite WAL 单库替代 JSON 账本"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cm-ev-03",
+      "session_id": "session-member-a",
+      "author": "member-a",
+      "kind": "user_message",
+      "content": "鉴权策略：本地环回接口采用临时启动 Token 校验防止跨页面请求。",
+      "observed_at": "2026-11-20T09:20:00+00:00",
+      "metadata": {
+        "member_id": "member-a",
+        "role": "user",
+        "source_ref": "conflict-micro/session-a.md",
+        "facts": [
+          {
+            "kind": "decision",
+            "subject_key": "arch.auth",
+            "value": "本地环回接口采用临时启动 Token 校验",
+            "quote": "本地环回接口采用临时启动 Token 校验"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cm-ev-04",
+      "session_id": "session-member-b",
+      "author": "member-b",
+      "kind": "user_message",
+      "content": "鉴权策略：本地环回接口仅依赖宿主进程环境变量免 Token 启动以降低接入成本。",
+      "observed_at": "2026-11-20T09:30:00+00:00",
+      "metadata": {
+        "member_id": "member-b",
+        "role": "user",
+        "source_ref": "conflict-micro/session-b.md",
+        "facts": [
+          {
+            "kind": "decision",
+            "subject_key": "arch.auth",
+            "value": "本地环回接口仅依赖宿主进程环境变量免 Token 启动",
+            "quote": "本地环回接口仅依赖宿主进程环境变量免 Token 启动"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cm-ev-05",
+      "session_id": "session-member-a",
+      "author": "member-a",
+      "kind": "user_message",
+      "content": "版本范围：首版聚焦个人开发模式，暂不上线团队多席位。",
+      "observed_at": "2026-11-20T09:40:00+00:00",
+      "metadata": {
+        "member_id": "member-a",
+        "role": "user",
+        "source_ref": "conflict-micro/session-a.md",
+        "facts": [
+          {
+            "kind": "decision",
+            "subject_key": "scope.release",
+            "value": "首版聚焦个人开发模式，暂不上线团队多席位",
+            "quote": "首版聚焦个人开发模式，暂不上线团队多席位"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cm-ev-06",
+      "session_id": "session-member-b",
+      "author": "member-b",
+      "kind": "user_message",
+      "content": "版本范围：首版必须同步包含团队多席位与自定义角色模板。",
+      "observed_at": "2026-11-20T09:50:00+00:00",
+      "metadata": {
+        "member_id": "member-b",
+        "role": "user",
+        "source_ref": "conflict-micro/session-b.md",
+        "facts": [
+          {
+            "kind": "decision",
+            "subject_key": "scope.release",
+            "value": "首版必须同步包含团队多席位与自定义角色模板",
+            "quote": "首版必须同步包含团队多席位与自定义角色模板"
+          }
+        ]
+      }
+    }
+  ]
+}

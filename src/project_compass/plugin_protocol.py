@@ -14,6 +14,7 @@ from .text_summary import (
 )
 
 PROTOCOL_VERSION = 1
+MAX_COMPACT_SPILLS = 15
 
 
 def validate_protocol_version(value: Any) -> None:
@@ -243,27 +244,48 @@ def build_compact_project_context(
             "summary": ref[:50],
         })
 
-    # 5. Spill: Truncate long test stacks, raw command traces, logs into pointers
-    spills = []
+    # 5. Spill: Bound long test stacks, raw command traces, logs into <=15 prioritized pointers
     all_ev = state.get("evidence", [])
     if not all_ev and events:
         all_ev = [ev.to_dict() if hasattr(ev, "to_dict") else ev for ev in events]
 
     spillable_kinds = {"test_result", "command_execution", "tool_result", "file_snapshot"}
+    deduped_spills: list[tuple[bool, dict[str, Any]]] = []
+    seen_spill_idx: dict[str, int] = {}
     for ev in all_ev:
-        ev_id = ev.get("id", "")
-        kind = ev.get("kind", "")
+        ev_id = str(ev.get("id", "") or "")
+        kind = str(ev.get("kind", "") or "")
         preview = ev.get("content_preview") or ev.get("content") or ""
         content = ev.get("content") or preview
-        byte_size = len(str(content).encode("utf-8"))
+        content_str = str(content)
+        byte_size = len(content_str.encode("utf-8"))
         if kind in spillable_kinds or byte_size > 150:
-            spills.append({
+            meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+            exit_code = ev.get("exit_code") if "exit_code" in ev else meta.get("exit_code")
+            upper_head = content_str[:300].upper()
+            is_high_signal = (
+                (kind in {"test_result", "command_execution"} and exit_code not in (None, 0))
+                or any(marker in upper_head for marker in ("FAILED", "TRACEBACK", "ERROR:"))
+            )
+            spill_entry = {
                 "id": ev_id,
                 "kind": kind,
                 "bytes": byte_size,
                 "pointer": f"[{ev_id}: {_format_size(byte_size)}] -> call query_state(\"{ev_id}\")",
                 "summary": str(preview)[:50].replace("\n", " ").strip(),
-            })
+            }
+            if ev_id and ev_id in seen_spill_idx:
+                deduped_spills[seen_spill_idx[ev_id]] = (is_high_signal, spill_entry)
+            else:
+                if ev_id:
+                    seen_spill_idx[ev_id] = len(deduped_spills)
+                deduped_spills.append((is_high_signal, spill_entry))
+
+    spills_total = len(deduped_spills)
+    high_signal_spills = [entry for is_hi, entry in reversed(deduped_spills) if is_hi]
+    other_spills = [entry for is_hi, entry in reversed(deduped_spills) if not is_hi]
+    spills = (high_signal_spills + other_spills)[:MAX_COMPACT_SPILLS]
+    spills_omitted = max(0, spills_total - len(spills))
 
     next_short = ""
     next_summary = None
@@ -288,7 +310,7 @@ def build_compact_project_context(
     top_hint = next(iter(state.get("agent_hints") or []), None)
     hint_tail = ""
     if isinstance(top_hint, dict) and top_hint.get("text"):
-        hint_tail = f" · 提示：{summarize_node_title(top_hint['text'], max_chars=28)}"
+        hint_tail = f" · 提示：{summarize_node_title(top_hint['text'], max_chars=52)}"
     elif next_short:
         hint_tail = f" · 当前下一步「{next_short}」"
 
@@ -299,14 +321,18 @@ def build_compact_project_context(
     nudge_lines = [line_1, line_2]
 
     inline_data = {
-        "core_goal": core_goal,
-        "core_goal_status": core_goal_status,
         **({"next_consensus": next_summary} if next_summary else {}),
         "accepted_count": len(compact_accepted),
         "pending_count": len(pending_proposals),
         "pitfall_count": len(open_pitfalls),
         "conflict_count": len(compact_conflicts),
-        "nudge_lines": nudge_lines,
+        "spills_total": spills_total,
+        "spills_omitted": spills_omitted,
+        **(
+            {"spill_note": f"已省略更早 {spills_omitted} 条执行记录；需回查任意历史原文请调 query_state"}
+            if spills_omitted > 0
+            else {}
+        ),
     }
 
     return {

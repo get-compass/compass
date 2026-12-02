@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from .decision_graph import extract_dialogue_rich_facts
-from .evidence_filters import SENSITIVE, is_platform_control, parse_iso_timestamp
+from .evidence_filters import has_sensitive_text, is_platform_control, parse_iso_timestamp
 from .models import EvidenceEvent
 
 
@@ -71,7 +71,7 @@ class AntigravityTranscriptAdapter:
             content = record.get("content") or ""
             match = USER_REQUEST_RE.search(content)
             cleaned_content = match.group(1).strip() if match else content.strip()
-            if not cleaned_content or is_platform_control(cleaned_content, kind="user_message") or SENSITIVE.search(cleaned_content):
+            if not cleaned_content or is_platform_control(cleaned_content, kind="user_message") or has_sensitive_text(cleaned_content):
                 return events
             event_id = f"agy-u-{sess_tag}-{step_index}-{_hash_content(cleaned_content)}"
             facts = _extract_message_facts(cleaned_content, "user_statement")
@@ -99,7 +99,7 @@ class AntigravityTranscriptAdapter:
 
         elif source == "MODEL" and record_type == "PLANNER_RESPONSE":
             content = (record.get("content") or "").strip()
-            if content and not is_platform_control(content, kind="assistant_message") and not SENSITIVE.search(content):
+            if content and not is_platform_control(content, kind="assistant_message") and not has_sensitive_text(content):
                 event_id = f"agy-a-{sess_tag}-{step_index}-{_hash_content(content)}"
                 facts = _extract_message_facts(content, "assistant_report")
                 metadata = {
@@ -137,7 +137,7 @@ class AntigravityTranscriptAdapter:
                             summary += f": {tool_args['CommandLine']}"
                         elif "Path" in tool_args:
                             summary += f": {tool_args['Path']}"
-                        if SENSITIVE.search(summary):
+                        if has_sensitive_text(summary):
                             continue
                         call_id = f"agy-call-{sess_tag}-{step_index}-{call_index}-{_hash_content(summary)}"
                         events.append(
@@ -163,7 +163,7 @@ class AntigravityTranscriptAdapter:
             ts_match = _ASK_TS_HEADER_RE.match(raw_content)
             stripped_answer = raw_content[ts_match.end():].strip() if ts_match else raw_content
             if (ts_match or pending_ask_question) and re.match(r"^A1:\s+\S", stripped_answer):
-                if not SENSITIVE.search(stripped_answer):
+                if not has_sensitive_text(stripped_answer):
                     facts = _extract_message_facts(stripped_answer, "user_statement")
                     ans_meta: dict[str, Any] = {
                         "source_ref": f"agy-transcript:{step_index}",
@@ -188,7 +188,7 @@ class AntigravityTranscriptAdapter:
                     )
                 return events
 
-            if include_tools and raw_content and not SENSITIVE.search(raw_content):
+            if include_tools and raw_content and not has_sensitive_text(raw_content):
                 bounded = raw_content[:max_tool_chars]
                 res_id = f"agy-res-{sess_tag}-{step_index}-{_hash_content(bounded)}"
                 res_meta: dict[str, Any] = {

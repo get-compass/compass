@@ -203,7 +203,7 @@ def _handle_run(args) -> int:
                 )
             )
         else:
-            layers.append(run_contract(context, load_contract_cases(contract_path)))
+            layers.append(run_contract(context, load_contract_cases(contract_path), source_root=args.source_root))
     else:
         print(f"contract expectations not found at {contract_path}; L4 failed", file=sys.stderr)
         layers.append(

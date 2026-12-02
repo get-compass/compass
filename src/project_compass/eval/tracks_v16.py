@@ -150,6 +150,7 @@ def _score_predictions(extracted_facts: list[dict[str, Any]], milestones: list[d
     non_doc = [f for f in extracted_facts if str(f.get("author") or "") != "project-documents"]
     matched_milestones: list[dict[str, Any]] = []
     matched_fact_ids: set[str] = set()
+    used_fact_indices: set[int] = set()
     stage_hits = 0
     premise_total = 0
     premise_status_hits = 0
@@ -167,11 +168,16 @@ def _score_predictions(extracted_facts: list[dict[str, Any]], milestones: list[d
             rejected_total += 1
 
         hit = None
-        for f in non_doc:
+        hit_idx = -1
+        for idx, f in enumerate(non_doc):
+            if idx in used_fact_indices:
+                continue
             if _matches_milestone(f, ms):
                 hit = f
+                hit_idx = idx
                 break
         if hit is not None:
+            used_fact_indices.add(hit_idx)
             matched_fact_ids.add(str(hit.get("id") or ""))
             dc = hit.get("decision_context") or {}
             st = dc.get("stage")
@@ -718,20 +724,62 @@ def _score_hint_list_deterministic(scenario: dict[str, Any], hints: list[dict[st
     }
 
 
+def _summarize_state_for_critic(state: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        return {}
+    brief = state.get("handoff_brief") if isinstance(state.get("handoff_brief"), dict) else {}
+    team = state.get("team") if isinstance(state.get("team"), dict) else {}
+    facts_summary = []
+    for fact in (team.get("facts") or [])[:10]:
+        if not isinstance(fact, dict):
+            continue
+        dc = fact.get("decision_context") if isinstance(fact.get("decision_context"), dict) else {}
+        facts_summary.append({
+            "id": fact.get("id"),
+            "kind": fact.get("kind"),
+            "status": fact.get("status"),
+            "stage": dc.get("stage"),
+            "premise_status": dc.get("premise_status"),
+            "value": str(fact.get("short_title") or fact.get("value") or "")[:120],
+            "evidence_ids": list(fact.get("evidence_ids") or []),
+        })
+    activity_summary = []
+    for member_view in (state.get("personal") or {}).values():
+        if not isinstance(member_view, dict):
+            continue
+        for item in (member_view.get("activity_stream") or [])[:5]:
+            if isinstance(item, dict):
+                activity_summary.append({
+                    "action_kind": item.get("action_kind"),
+                    "summary": str(item.get("summary") or "")[:120],
+                    "exit_code": item.get("exit_code"),
+                    "source_ref": item.get("source_ref"),
+                    "evidence_ids": list(item.get("evidence_ids") or []),
+                })
+    return {
+        "goal": (brief.get("focus_goal") or {}).get("value") or brief.get("goal") or "",
+        "next_consensus": (brief.get("next_consensus") or {}).get("value") or "",
+        "facts": facts_summary,
+        "recent_activity": activity_summary[:6],
+    }
+
+
 def _isolated_llm_critic_pair(
     scenario: dict[str, Any],
     cand_a: list[dict[str, Any]],
     cand_b: list[dict[str, Any]],
     *,
     seed: int,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Ask zero-context judge LLM to blindly score anonymized System X vs System Y."""
+    """Ask isolated judge LLM to blindly score anonymized System X vs System Y with grounded state."""
     rng = random.Random(seed)
     swapped = bool(rng.randint(0, 1))
     sys_x, sys_y = (cand_b, cand_a) if swapped else (cand_a, cand_b)
     payload = {
         "scenario_title": scenario["title"],
         "expected_abstain": bool(scenario.get("expected_abstain")),
+        "ground_truth_state": _summarize_state_for_critic(state),
         "system_X_hints": [{"category": h.get("category"), "text": h.get("text"), "evidence_ids": h.get("evidence_ids")} for h in sys_x],
         "system_Y_hints": [{"category": h.get("category"), "text": h.get("text"), "evidence_ids": h.get("evidence_ids")} for h in sys_y],
     }
@@ -739,9 +787,9 @@ def _isolated_llm_critic_pair(
         {
             "role": "system",
             "content": (
-                "你是挑剔的零上下文代码工作台盲评评审。对比同一研发现场下 System X 与 System Y 给出的顶部顾问提示"
+                "你是挑剔的独立盲评评审。对照 ground_truth_state 中的真实状态与 evidence_ids，对比 System X 与 System Y 给出的顶部顾问提示"
                 "（[] 代表选择保持沉默不打扰；若场景本身健康，沉默应得高分；若存在未验前提、废案重提、AST 影响、未决分叉等真问题，"
-                "只有准确点出问题并带证据 ID 才高分，缺位或乱弹低分）。"
+                "只有准确点出问题并带真实存在的证据 ID 才高分，缺位、胡编证据或乱弹低分）。"
                 "分别从 usefulness(有用)、groundedness(证据可靠)、timeliness(时机恰当)、non_intrusiveness(低打扰) 四项给 0-10 分。"
                 '严格只输出 JSON：{"X":{"overall":8.5,"reason":"..."},"Y":{"overall":3.0,"reason":"..."}}。'
             ),
@@ -790,7 +838,7 @@ def run_advisor_critic_track(*, use_live_llm_critic: bool = False) -> dict[str, 
             "v16_top_text": v16_hints[0]["text"] if v16_hints else "",
         }
         if run_critic:
-            blind = _isolated_llm_critic_pair(sc, v15_hints, v16_hints, seed=20261120 + idx)
+            blind = _isolated_llm_critic_pair(sc, v15_hints, v16_hints, seed=20261120 + idx, state=st)
             if blind:
                 entry["llm_blind_critic"] = blind
                 llm_v15.append(blind["v15_critic"])

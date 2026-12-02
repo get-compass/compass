@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 from collections.abc import Callable
 import inspect
 from datetime import datetime, timezone
-from threading import RLock, Timer
+from threading import RLock, Thread, Timer
 import webbrowser
 
 from .agent_hints import AsyncHintCache, synthesize_investigation_summary
@@ -40,6 +40,15 @@ STATIC_ASSETS = {
 }
 
 ReviewCallback = Callable[..., dict]
+
+
+def _async_llm_hints_enabled() -> bool:
+    """Default-off polling LLM hints; opt in only via COMPASS_ENABLE_ASYNC_LLM_HINTS=1."""
+    return str(os.environ.get("COMPASS_ENABLE_ASYNC_LLM_HINTS", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
 class InvestigationStateChanged(RuntimeError):
@@ -801,7 +810,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                     from .onboarding import load_workspace_derived_context
                     self.derived_context = load_workspace_derived_context(ws)
         self.investigation_cache = {}
-        self.hint_cache = AsyncHintCache()
+        self.hint_cache = AsyncHintCache(enable_llm=_async_llm_hints_enabled())
         self.query_stats = {'total': 0, 'cache_hits': 0, 'questions': {}, 'recent': []}
         self._cached_base_state_key = None
         self._cached_base_state = None
@@ -820,6 +829,53 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 discover_fn()
             except (OSError, ValueError):
                 pass
+
+    def start_deferred_intake_sync(self, auto_intake, expected_project_path: str) -> None:
+        """Run initial transcript discovery and sync off the startup/switch critical path."""
+        if self.sample_mode or auto_intake is None or not expected_project_path:
+            return
+
+        def _worker() -> None:
+            try:
+                self.pre_sync_discovery()
+                if getattr(auto_intake, "_last_discover_mono", 0.0) == 0.0:
+                    pre_discover_fn = getattr(auto_intake, "pre_discover", None)
+                    if callable(pre_discover_fn):
+                        pre_discover_fn(force=True)
+            except (OSError, ValueError):
+                pass
+            with self.state_lock:
+                if self.dashboard_project_path != expected_project_path:
+                    return
+                try:
+                    status = auto_intake.sync(self.dashboard_events, min_interval_sec=0.0)
+                except (OSError, ValueError):
+                    status = {"enabled": False, "channel": "antigravity"}
+                if isinstance(status, dict):
+                    self.intake_status = status
+                    if status.get("updated"):
+                        ws = self.active_workspace()
+                        if ws is not None and ws.exists():
+                            try:
+                                fresh_events, confirmed, history, fact_reviews = ws.load_full_state()
+                            except (OSError, ValueError):
+                                fresh_events = None
+                            if fresh_events is not None:
+                                self.dashboard_events[:] = fresh_events
+                                self.dashboard_confirmed_relations[:] = confirmed
+                                self.dashboard_review_history[:] = history
+                                self.dashboard_fact_reviews[:] = fact_reviews
+                                sync_cb = getattr(self.review_callback, "sync_from_disk", None)
+                                if callable(sync_cb):
+                                    sync_cb(confirmed, history, fact_reviews)
+                                self._workspace_signature = ws.state_stat_signature()
+                self.dashboard_version += 1
+                self._cached_base_state_key = None
+                self._cached_base_state = None
+                self._latest_state_snapshot = None
+                self.last_dashboard_revision = None
+
+        Thread(target=_worker, daemon=True).start()
 
     def _session_members(self) -> dict[str, str]:
         if self.intake_status.get('enabled') and self.intake_status.get('thread_id') and self.intake_status.get('member_id'):
@@ -861,8 +917,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             from .transcript_watcher import AutoTranscriptIntake, infer_primary_human_member
 
             ws = ProjectWorkspace(ws_root, resolved)
-            fresh_events, _ = cold_start_bootstrap_workspace(ws)
-            confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
+            if ws.exists():
+                fresh_events, confirmed, history, fact_reviews = ws.load_full_state()
+            else:
+                fresh_events, _ = cold_start_bootstrap_workspace(ws)
+                confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
             self.dashboard_events[:] = fresh_events
             review_cb, confirmed, history, fact_reviews = _review_callback(
                 self.dashboard_events,
@@ -880,8 +939,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 member_id=human_member,
                 initial_events=self.dashboard_events,
                 include_tools=True,
+                defer_initial_bind=True,
             )
-            tx_initial = auto_intake.initial_status(self.dashboard_events)
+            tx_initial = dict(auto_intake._last_status)
             self.workspace_root = ws_root
             self.dashboard_project_path = str(resolved)
             self.dashboard_confirmed_relations[:] = confirmed
@@ -902,7 +962,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self.derived_context = load_workspace_derived_context(ws)
             self._workspace_signature = ws.state_stat_signature() if ws.exists() else None
             self.investigation_cache.clear()
-            self.hint_cache = AsyncHintCache()
+            self.hint_cache = AsyncHintCache(enable_llm=_async_llm_hints_enabled())
             self._cached_base_state_key = None
             self._cached_base_state = None
             self._latest_state_snapshot = None
@@ -913,6 +973,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self._last_derived_check_mono = 0.0
             self.dashboard_version += 1
             self.last_dashboard_revision = None
+            self.start_deferred_intake_sync(auto_intake, str(resolved))
             return self.dashboard_state()
 
     def record_workspace_signature(self) -> None:
@@ -949,8 +1010,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             return force_reload
         changed = force_reload or (sig != self._workspace_signature)
         if changed:
-            fresh_events = ws.load()
-            confirmed, history, fact_reviews = ws.load_review_state()
+            fresh_events, confirmed, history, fact_reviews = ws.load_full_state()
             self.dashboard_events[:] = fresh_events
             self.dashboard_confirmed_relations[:] = confirmed
             self.dashboard_review_history[:] = history

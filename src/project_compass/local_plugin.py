@@ -43,9 +43,10 @@ from .text_summary import (
 
 def cold_start_bootstrap_workspace(workspace) -> tuple[list, bool]:
     """Perform read-only cold-start doc scan & candidate intake when a workspace has no saved events."""
-    has_events = workspace.exists() and len(workspace.load()) > 0
-    if has_events:
-        return workspace.load(), False
+    if workspace.exists():
+        events = workspace.load()
+        if events:
+            return events, False
     scanned = [
         ev for ev in scan_project(workspace.project_path)
         if ev.kind == "file_snapshot"

@@ -32,3 +32,12 @@ docs/archive/
 docs/ZETARIS_DEMO_CHALLENGE_55S.md
 docs/GITHUB_PORTFOLIO_CURATION_2026-11-15.md
 
+# Local development, agent memory, and marketing/review drafts
+.agents/
+docs/articles/
+docs/reviews/v1.8-baseline/
+docs/COMPASS_LAUNCH_*.md
+docs/COMPASS_VIDEO_*.md
+docs/COMPASS_VOICEOVER_*.md
+docs/COMPASS_POST_RELEASE_GOVERNANCE_AND_ARCHITECTURE_2026-11-30.md
+

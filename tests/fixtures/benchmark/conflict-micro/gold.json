@@ -1,0 +1,10 @@
+{
+  "format": "project-compass-eval-gold",
+  "version": 1,
+  "meta": {
+    "purpose": "多立场冲突微语料：用于验证非空洞冲突可见性与双边保留",
+    "synthetic": true
+  },
+  "facts": [],
+  "questions": []
+}

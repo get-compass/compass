@@ -17,6 +17,7 @@ from urllib.parse import quote as url_quote
 
 from .antigravity_adapter import AntigravityTranscriptAdapter, infer_transcript_session_id
 from .direction_intake import record_direction_candidates
+from .evidence_filters import atomic_write_text, path_lock
 from .models import EvidenceEvent
 from .user_task_intake import record_user_task_candidates
 
@@ -236,6 +237,8 @@ class TranscriptWatcher:
         include_tools: bool = True,
         max_tool_chars: int = 8000,
         max_initial_tool_events: int = 240,
+        max_initial_read_bytes: int = 2 * 1024 * 1024,
+        cursor_path: str | Path | None = None,
         session_members: dict[str, str] | None = None,
         initial_events: list[EvidenceEvent] | None = None,
     ) -> None:
@@ -245,15 +248,68 @@ class TranscriptWatcher:
         self.include_tools = include_tools
         self.max_tool_chars = max_tool_chars
         self.max_initial_tool_events = max(0, int(max_initial_tool_events))
+        self.max_initial_read_bytes = int(max_initial_read_bytes)
+        self.cursor_path: Path | None = Path(cursor_path).expanduser().resolve() if cursor_path is not None else None
         self.session_members = session_members if session_members is not None else {}
         self.last_byte_offset: int = 0
         self.line_count: int = 0
         self.known_event_ids: set[str] = set()
         self._pending_ask_question: bool = False
 
+        if self.cursor_path is not None:
+            saved_offset, saved_line_count = self._load_cursor()
+            if saved_offset > 0:
+                try:
+                    file_size = self.path.stat().st_size if self.path.is_file() else -1
+                except OSError:
+                    file_size = -1
+                if 0 < saved_offset <= file_size:
+                    self.last_byte_offset = saved_offset
+                    self.line_count = saved_line_count
+
         if initial_events:
             for event in initial_events:
                 self.known_event_ids.add(event.id)
+
+    def _load_cursor(self) -> tuple[int, int]:
+        if self.cursor_path is None or not self.cursor_path.is_file():
+            return (0, 0)
+        try:
+            with path_lock(self.cursor_path):
+                if not self.cursor_path.is_file():
+                    return (0, 0)
+                data = json.loads(self.cursor_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return (0, 0)
+            entry = data.get(str(self.path))
+            if not isinstance(entry, dict):
+                return (0, 0)
+            offset = max(0, int(entry.get("offset") or 0))
+            line_count = max(0, int(entry.get("line_count") or 0))
+            return (offset, line_count)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return (0, 0)
+
+    def _save_cursor(self) -> None:
+        if self.cursor_path is None:
+            return
+        try:
+            with path_lock(self.cursor_path):
+                data: dict[str, Any] = {}
+                if self.cursor_path.is_file():
+                    try:
+                        loaded = json.loads(self.cursor_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            data = loaded
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        data = {}
+                data[str(self.path)] = {
+                    "offset": int(self.last_byte_offset),
+                    "line_count": int(self.line_count),
+                }
+                atomic_write_text(self.cursor_path, json.dumps(data, ensure_ascii=False, indent=2))
+        except (OSError, ValueError, TypeError):
+            pass
 
     def sync(
         self,
@@ -278,6 +334,7 @@ class TranscriptWatcher:
         if not self.path.exists() or not self.path.is_file():
             return _build_status(False, 0, error="transcript file does not exist")
 
+        prev_offset = self.last_byte_offset
         file_size = self.path.stat().st_size
         if file_size < self.last_byte_offset:
             # File was truncated or rotated: reset offset
@@ -285,22 +342,70 @@ class TranscriptWatcher:
             self.line_count = 0
 
         was_initial_backfill = self.last_byte_offset == 0
+        tail_trimmed = False
+        skipped_prefix_bytes = 0
         batch_new_events: list[EvidenceEvent] = []
 
         with self.path.open("rb") as handle:
-            handle.seek(self.last_byte_offset)
-            raw_bytes = handle.read()
+            if was_initial_backfill and self.max_initial_read_bytes > 0 and file_size > self.max_initial_read_bytes:
+                start_offset = file_size - self.max_initial_read_bytes
+                tail_trimmed = True
+                if start_offset > 0:
+                    handle.seek(start_offset - 1)
+                    chunk = handle.read()
+                    prev_byte = chunk[:1]
+                    raw_bytes = chunk[1:]
+                else:
+                    handle.seek(0)
+                    prev_byte = b"\n"
+                    raw_bytes = handle.read()
+
+                if prev_byte != b"\n":
+                    first_newline_idx = raw_bytes.find(b"\n")
+                    if first_newline_idx == -1:
+                        return _build_status(
+                            False,
+                            0,
+                            offset=self.last_byte_offset,
+                            pending_partial_line=True,
+                            tail_trimmed=True,
+                            skipped_prefix_bytes=start_offset,
+                        )
+                    skip_len = first_newline_idx + 1
+                    skipped_prefix_bytes = start_offset + skip_len
+                    raw_bytes = raw_bytes[skip_len:]
+                else:
+                    skipped_prefix_bytes = start_offset
+                self.last_byte_offset = skipped_prefix_bytes
+            else:
+                handle.seek(self.last_byte_offset)
+                raw_bytes = handle.read()
 
             if not raw_bytes:
-                return _build_status(False, 0, offset=self.last_byte_offset)
+                if self.last_byte_offset != prev_offset:
+                    self._save_cursor()
+                extra_empty: dict[str, Any] = {"offset": self.last_byte_offset}
+                if tail_trimmed:
+                    extra_empty["tail_trimmed"] = True
+                    extra_empty["skipped_prefix_bytes"] = skipped_prefix_bytes
+                return _build_status(False, 0, **extra_empty)
 
             # Line-incompleteness protection:
             # If the chunk does not end with a newline, the last line is still being written.
             if not raw_bytes.endswith(b"\n"):
                 last_newline_idx = raw_bytes.rfind(b"\n")
                 if last_newline_idx == -1:
+                    if self.last_byte_offset != prev_offset:
+                        self._save_cursor()
+                    extra_partial: dict[str, Any] = {
+                        "offset": self.last_byte_offset,
+                        "pending_partial_line": True,
+                    }
+                    if tail_trimmed:
+                        extra_partial["tail_trimmed"] = True
+                        extra_partial["skipped_prefix_bytes"] = skipped_prefix_bytes
                     # Incomplete line; wait for the rest to be flushed
-                    return _build_status(False, 0, offset=self.last_byte_offset, pending_partial_line=True)
+                    return _build_status(False, 0, **extra_partial)
                 valid_chunk = raw_bytes[: last_newline_idx + 1]
                 self.last_byte_offset += last_newline_idx + 1
             else:
@@ -369,13 +474,23 @@ class TranscriptWatcher:
                     target_events, project_workspace, session_members=self.session_members
                 )
 
+        if self.last_byte_offset != prev_offset:
+            self._save_cursor()
+
         updated = bool(batch_new_events) or direction_status.get("updated", False) or task_status.get("updated", False)
+
+        extra_status: dict[str, Any] = {
+            "offset": self.last_byte_offset,
+            "line_count": self.line_count,
+        }
+        if tail_trimmed:
+            extra_status["tail_trimmed"] = True
+            extra_status["skipped_prefix_bytes"] = skipped_prefix_bytes
 
         return _build_status(
             updated,
             len(batch_new_events),
-            offset=self.last_byte_offset,
-            line_count=self.line_count,
+            **extra_status,
         )
 
 
@@ -391,20 +506,39 @@ class AutoTranscriptIntake:
         brain_root: str | Path | None = None,
         initial_events: list[EvidenceEvent] | None = None,
         include_tools: bool = True,
+        max_initial_read_bytes: int = 2 * 1024 * 1024,
+        cursor_path: str | Path | None = None,
+        defer_initial_bind: bool = False,
     ) -> None:
         self.project_path = Path(project_path).expanduser().resolve()
         self.workspace = workspace
         self.member_id = (member_id or "antigravity").strip() or "antigravity"
         self.brain_root = brain_root
         self.include_tools = include_tools
+        self.max_initial_read_bytes = int(max_initial_read_bytes)
+        if cursor_path is not None:
+            self.cursor_path: Path | None = Path(cursor_path).expanduser().resolve()
+        elif workspace is not None and getattr(workspace, "state_path", None) is not None:
+            self.cursor_path = Path(workspace.state_path).parent / "transcript-cursors.json"
+        else:
+            self.cursor_path = None
         self._sync_lock = Lock()
         self.watcher: TranscriptWatcher | None = None
         self._last_sig: tuple[int, int] | None = None
         self._last_check_mono = 0.0
         self._last_discover_mono = 0.0
         self._discovered_candidate: Path | None = None
-        self._last_status: dict[str, Any] = {"enabled": False, "channel": "antigravity"}
-        self._bind_latest(initial_events=initial_events, force=True)
+        self._deferred_bind_pending: bool = bool(defer_initial_bind)
+        if defer_initial_bind:
+            self._last_status: dict[str, Any] = {
+                "enabled": True,
+                "channel": "antigravity",
+                "syncing": True,
+                "member_id": self.member_id,
+            }
+        else:
+            self._last_status = {"enabled": False, "channel": "antigravity"}
+            self._bind_latest(initial_events=initial_events, force=True)
 
     def pre_discover(self, *, force: bool = False) -> None:
         """Run transcript directory discovery off the HTTP state lock when cooldown elapses."""
@@ -445,6 +579,8 @@ class AutoTranscriptIntake:
             resolved_found,
             member_id=self.member_id,
             include_tools=self.include_tools,
+            max_initial_read_bytes=self.max_initial_read_bytes,
+            cursor_path=self.cursor_path,
             initial_events=events_seed,
         )
         self._last_sig = None
@@ -460,6 +596,13 @@ class AutoTranscriptIntake:
         *,
         min_interval_sec: float = 1.5,
     ) -> dict[str, Any]:
+        with self._sync_lock:
+            if self._deferred_bind_pending and min_interval_sec > 0:
+                out = dict(self._last_status)
+                out["updated"] = False
+                out["new_events_count"] = 0
+                return out
+            self._deferred_bind_pending = False
         now_mono = time.monotonic()
         allow_rediscover = (min_interval_sec <= 0) or ((now_mono - self._last_check_mono) >= min_interval_sec)
         pending_switch = False

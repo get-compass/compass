@@ -16,7 +16,12 @@ LAYER_ID = "L1"
 TITLE = "结构层：摄入、归属与两层真相"
 
 
-def run_structure(corpus: Corpus, *, events=None) -> LayerResult:
+def run_structure(
+    corpus: Corpus,
+    *,
+    events=None,
+    require_conflicts: bool = False,
+) -> LayerResult:
     """Measure ingestion, member attribution and truth separation.
 
     ``events`` may carry the proposals an extractor produced; the truth-layer
@@ -164,14 +169,20 @@ def run_structure(corpus: Corpus, *, events=None) -> LayerResult:
         ),
         Metric(
             "conflict_visibility",
-            ratio(conflicts_visible, len(conflict_subjects)) if conflict_subjects else 1.0,
+            ratio(conflicts_visible, len(conflict_subjects))
+            if conflict_subjects
+            else (0.0 if require_conflicts else 1.0),
             1.0,
             HIGHER,
             hard=True,
             detail=(
                 "冲突主张在团队视图中同时保留两侧"
                 if conflict_subjects
-                else "当前语料含 0 处冲突，属空洞通过（vacuous pass）"
+                else (
+                    "要求至少 1 处真实冲突，但当前语料含 0 处冲突（拒绝空洞通过）"
+                    if require_conflicts
+                    else "当前语料含 0 处冲突，属空洞通过（vacuous pass）"
+                )
             ),
         ),
     )

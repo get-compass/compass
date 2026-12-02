@@ -1,4 +1,4 @@
-const state = { data: null, lens: "personal", workMode: null, workbenchView: readStorage("compass_workbench_view") === "mindmap" ? "mindmap" : "list", member: null, evidenceQuery: "", layer: "overview", refreshing: false, quickNotePending: false, anchorEditing: null, anchorSaving: false, pendingSignerAction: null, revision: 0, investigationRequest: 0, projectId: null, activeChapterId: null, activeWorkspaceUri: "", inflightWorkspaceUri: "", pendingWorkspaceUri: "", sidecarActivating: false, freshFactIds: new Set(), freshTimer: null, evidenceCache: Object.create(null), evidenceRequestSeq: 0, popoverTimer: null, popoverAnchor: null, popoverCurrentId: null, lastTriggerElement: null, lastModalTrigger: null, lastDrawerTrigger: null, lastDrawerTriggerSpec: null, copyRestoreTimer: null, toastTimer: null, toastUndoKey: null, exportTimers: Object.create(null), delayedQueue: new Map(), armTimers: new Map(), armedKeys: new Map(), openDetails: new Set(), lastCopyRetryBrief: "", hasRenderedOnce: false, activeTransition: null };
+const state = { data: null, lens: "personal", workMode: null, workbenchView: readStorage("compass_workbench_view") === "mindmap" ? "mindmap" : "list", member: null, evidenceQuery: "", layer: "overview", refreshing: false, quickNotePending: false, anchorEditing: null, anchorSaving: false, pendingSignerAction: null, revision: 0, investigationRequest: 0, projectId: null, activeChapterId: null, activeWorkspaceUri: "", inflightWorkspaceUri: "", pendingWorkspaceUri: "", sidecarActivating: false, freshFactIds: new Set(), freshTimer: null, evidenceCache: Object.create(null), evidenceRequestSeq: 0, popoverTimer: null, popoverAnchor: null, popoverCurrentId: null, lastTriggerElement: null, lastModalTrigger: null, lastDrawerTrigger: null, lastDrawerTriggerSpec: null, copyRestoreTimer: null, toastTimer: null, toastUndoKey: null, exportTimers: Object.create(null), delayedQueue: new Map(), delayedBatches: new Map(), armTimers: new Map(), armedKeys: new Map(), openDetails: new Set(), lastCopyRetryBrief: "", hasRenderedOnce: false, activeTransition: null };
 
 function renderWithTransition(fn) {
   const reduceMotion = typeof window !== "undefined"
@@ -875,6 +875,18 @@ async function commitDelayedReview(key, commitOptions = {}) {
 }
 
 function undoDelayedReview(key) {
+  const batch = state.delayedBatches?.get?.(key);
+  if (batch) {
+    if (batch.timer) clearTimeout(batch.timer);
+    state.delayedBatches.delete(key);
+    for (const itemKey of batch.itemKeys) {
+      const entry = state.delayedQueue?.get?.(itemKey);
+      if (entry && entry.batchKey === key) state.delayedQueue.delete(itemKey);
+    }
+    render();
+    showCompassToast("已撤销，记录已恢复", { durationMs: 2500 });
+    return true;
+  }
   const entry = state.delayedQueue?.get?.(key);
   if (!entry) return false;
   if (entry.timer) clearTimeout(entry.timer);
@@ -882,6 +894,77 @@ function undoDelayedReview(key) {
   render();
   showCompassToast("已撤销，记录已恢复", { durationMs: 2500 });
   return true;
+}
+
+async function commitDelayedBatchIgnore(batchKey) {
+  const batch = state.delayedBatches?.get?.(batchKey);
+  if (!batch || batch.committed) return false;
+  batch.committed = true;
+  if (batch.timer) clearTimeout(batch.timer);
+  state.delayedBatches.delete(batchKey);
+  for (const itemKey of batch.itemKeys) {
+    const entry = state.delayedQueue?.get?.(itemKey);
+    if (entry && entry.batchKey === batchKey) {
+      entry.committed = true;
+      state.delayedQueue.delete(itemKey);
+    }
+  }
+  if (batch.projectId && state.projectId && batch.projectId !== state.projectId) {
+    if (state.toastUndoKey === batchKey) showCompassToast("");
+    return false;
+  }
+  if (state.toastUndoKey === batchKey) showCompassToast("");
+  await batchIgnoreFacts(batch.ids.join(","));
+  return true;
+}
+
+function queueDelayedBatchIgnore(rawIds) {
+  if (state.data?.project?.read_only || state.batchIgnorePending) return;
+  const ids = String(rawIds || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!ids.length) return;
+  const isSolo = effectiveWorkMode() === "solo";
+  const reviewer = resolveSigner(isSolo);
+  if (!reviewer) {
+    showCompassToast("批量忽略前，请先在工具栏填写负责人姓名", { tone: "error" });
+    document.getElementById("reviewer-input")?.focus?.();
+    return;
+  }
+  state.delayedBatches ||= new Map();
+  const batchKey = `batch_reject:${Date.now()}:${ids.length}`;
+  const itemKeys = [];
+  for (const factId of ids) {
+    const itemKey = `reject_fact:${factId}`;
+    const prev = state.delayedQueue.get(itemKey);
+    if (prev?.timer) clearTimeout(prev.timer);
+    state.delayedQueue.set(itemKey, {
+      key: itemKey,
+      factId,
+      action: "reject_fact",
+      isWithdraw: false,
+      reviewer,
+      note: "超过72小时批量忽略",
+      projectId: state.projectId,
+      timer: null,
+      committed: false,
+      batchKey,
+    });
+    itemKeys.push(itemKey);
+  }
+  const timer = makeSafeTimer(() => { commitDelayedBatchIgnore(batchKey); }, 5000);
+  state.delayedBatches.set(batchKey, {
+    key: batchKey,
+    ids,
+    itemKeys,
+    timer,
+    projectId: state.projectId,
+    committed: false,
+  });
+  render();
+  showCompassToast(`已忽略 ${ids.length} 条更早未处理想法，保留原始档案（5秒内可撤销）`, {
+    durationMs: 5500,
+    undoKey: batchKey,
+    actions: [{ label: "撤销", onClick: () => undoDelayedReview(batchKey) }],
+  });
 }
 
 function queueDelayedFactReview(factId, action, options = {}) {
@@ -932,6 +1015,10 @@ function queueDelayedFactReview(factId, action, options = {}) {
 }
 
 async function flushDelayedReviews(options = {}) {
+  for (const batch of (state.delayedBatches?.values?.() || [])) {
+    if (batch?.timer) clearTimeout(batch.timer);
+  }
+  state.delayedBatches?.clear?.();
   const keys = [...(state.delayedQueue?.keys?.() || [])];
   if (!keys.length) return [];
   const settled = await Promise.allSettled(keys.map((key) => commitDelayedReview(key, options)));
@@ -1016,6 +1103,11 @@ function formatDispatchBrief(fact) {
   return `【Compass 已确认推进】${title}\n确认内容：${value}${evLine}\n请按此已确认事项执行，不要偏离或回退。`;
 }
 
+function renderCardSidecarSendBtn(factId) {
+  if (!hasSidecarBridge() || typeof window.sidecar?.agent?.sendMessage !== "function") return "";
+  return `<button type="button" class="mini-btn sidecar-send-btn" data-dispatch-fact-target="send" data-fact-id="${esc(factId)}" title="确认并直接发入当前对话">⚡ 直发 AI</button>`;
+}
+
 function decisionActionBar(fact, isSolo, effectiveStatus) {
   if (effectiveStatus === "accepted" || effectiveStatus === "dialogue_decided") {
     const isDialogue = effectiveStatus === "dialogue_decided";
@@ -1023,7 +1115,7 @@ function decisionActionBar(fact, isSolo, effectiveStatus) {
       ? `<button type="button" class="mini-btn accept-btn" data-inline-review="accept_fact" data-target-id="${esc(fact.id)}" title="正式确认为项目核心记录">✓ 确认</button>`
       : "";
     const dispatchBtn = !state.data.project?.read_only
-      ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="加入待优先处理并发送或复制给 AI">${isDialogue ? "✓ 确认并发给 AI" : "↗ 发给 AI 执行"}</button>`
+      ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="加入待优先处理并发送或复制给 AI">${isDialogue ? "✓ 确认并发给 AI" : "↗ 发给 AI 执行"}</button>${renderCardSidecarSendBtn(fact.id)}`
       : "";
     const withdrawBtn = !state.data.project?.read_only
       ? `<button type="button" class="mini-btn reject-btn" data-inline-review="reject_fact" data-withdraw-confirmed="true" data-target-id="${esc(fact.id)}" title="从已确认列表中撤回（原始记录仍保留）">✕ 撤回</button>`
@@ -1038,7 +1130,7 @@ function decisionActionBar(fact, isSolo, effectiveStatus) {
     ? `<button type="button" class="mini-btn accept-btn" data-inline-review="accept_fact" data-target-id="${esc(fact.id)}" title="标记为已确认事项">✓ 确认</button>`
     : "";
   const dispatchBtn = canInlineAcceptFact(fact)
-    ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="确认后加入待优先处理并发给 AI">✓ 确认并发给 AI</button>`
+    ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="确认后加入待优先处理并发给 AI">✓ 确认并发给 AI</button>${renderCardSidecarSendBtn(fact.id)}`
     : "";
   const rejectBtn = effectiveStatus === "rejected"
     ? ""
@@ -1580,7 +1672,7 @@ function render() {
     let inlineTriage = "";
     if (accepted) {
       const dispatchBtn = !state.data.project?.read_only && !isCompleted
-        ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="加入待优先处理并发送或复制给 AI">${effectiveStatus === "dialogue_decided" ? "✓ 确认并发给 AI" : "↗ 发给 AI 执行"}</button>`
+        ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="加入待优先处理并发送或复制给 AI">${effectiveStatus === "dialogue_decided" ? "✓ 确认并发给 AI" : "↗ 发给 AI 执行"}</button>${renderCardSidecarSendBtn(fact.id)}`
         : "";
       const completeBtn = !state.data.project?.read_only && !isCompleted
         ? `<button type="button" class="mini-btn" data-inline-review="complete_fact" data-target-id="${esc(fact.id)}" title="标记已完成（5秒内可撤销）">✓ 标记已完成</button>`
@@ -1592,7 +1684,7 @@ function render() {
       inlineTriage = `<span class="in-card-actions">${doneBadge}${completeBtn}${dispatchBtn}${withdrawBtn}</span>`;
     } else if (!state.data.project?.read_only && !isCompleted) {
       const acceptBtn = canInlineAcceptFact(fact) ? `<button type="button" class="mini-btn accept-btn" data-inline-review="accept_fact" data-target-id="${esc(fact.id)}" title="标记为已确认">✓ 确认</button>` : "";
-      const dispatchBtn = canInlineAcceptFact(fact) ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="确认后加入待优先处理，同时发给 AI">✓ 确认并发给 AI</button>` : "";
+      const dispatchBtn = canInlineAcceptFact(fact) ? `<button type="button" class="mini-btn dispatch-btn" data-dispatch-fact="${esc(fact.id)}" title="确认后加入待优先处理，同时发给 AI">✓ 确认并发给 AI</button>${renderCardSidecarSendBtn(fact.id)}` : "";
       const rejectBtn = rejected ? "" : `<button type="button" class="mini-btn reject-btn" data-inline-review="reject_fact" data-target-id="${esc(fact.id)}" title="忽略此待办（5秒内可撤销）">✕ 忽略</button>`;
       inlineTriage = (acceptBtn || dispatchBtn || rejectBtn) ? `<span class="in-card-actions">${acceptBtn}${dispatchBtn}${rejectBtn}</span>` : "";
     }
@@ -3074,11 +3166,7 @@ function bindDynamicControls() {
     button.onclick = (event) => {
       event?.stopPropagation?.();
       event?.preventDefault?.();
-      const ids = button.dataset.batchIgnoreIds || "";
-      const count = ids ? ids.split(",").filter(Boolean).length : 0;
-      armConfirmButton(button, `再次点击确认忽略（${count} 条）`, () => {
-        batchIgnoreFacts(ids);
-      }, { armKey: "batch-ignore-stale" });
+      queueDelayedBatchIgnore(button.dataset.batchIgnoreIds || "");
     };
   });
   syncArmedButtons();
@@ -3103,13 +3191,29 @@ function bindDynamicControls() {
       }
     };
   });
+  document.querySelectorAll("[data-dispatch-fact-target]").forEach((button) => {
+    if (typeof button?.closest === "function" && button.closest("#evidence-drawer")) return;
+    button.onclick = (event) => {
+      event?.stopPropagation?.();
+      event?.preventDefault?.();
+      dispatchFact(button.dataset.factId, {
+        fromDrawer: false,
+        sidecarTarget: button.dataset.dispatchFactTarget || "send",
+      });
+    };
+    button.onkeydown = (event) => {
+      if (event?.key === "Enter" || event?.key === " ") {
+        event.stopPropagation?.();
+      }
+    };
+  });
   document.querySelectorAll("[data-fact-id]").forEach((el) => {
-    if (el?.dataset?.reviewId) return;
+    if (el?.dataset?.reviewId || el?.dataset?.dispatchFactTarget) return;
     if (typeof el?.hasAttribute === "function" && el.hasAttribute("data-review-id")) return;
     if (typeof el?.closest === "function" && el.closest("#evidence-drawer")) return;
     el.onclick = (event) => {
       if (event?.target && event.target !== el && typeof event.target.closest === "function") {
-        const hit = event.target.closest("[data-inline-review], [data-dispatch-fact], [data-evidence-id], button, a, input, textarea");
+        const hit = event.target.closest("[data-inline-review], [data-dispatch-fact], [data-dispatch-fact-target], [data-evidence-id], button, a, input, textarea");
         if (hit && hit !== el) return;
       }
       openFact(el.dataset.factId);

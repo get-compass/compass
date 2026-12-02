@@ -289,6 +289,15 @@ class OpenSourceReadinessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 exporter.export_public_release(leaked_repo, root / "export_fail", init_git=False)
 
+            uri_leaked_repo = root / "uri_leaked_repo"
+            (uri_leaked_repo / "docs").mkdir(parents=True)
+            (uri_leaked_repo / "docs" / "uri_leak.md").write_text(
+                "Ref: file:///" + "C:/" + "Users/alice/secret.md",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                exporter.export_public_release(uri_leaked_repo, root / "export_fail_uri", init_git=False)
+
     def test_o3_transcript_watcher_preserves_antigravity_channel_on_noop_sync(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

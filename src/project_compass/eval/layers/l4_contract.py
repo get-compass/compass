@@ -82,7 +82,13 @@ def load_contract_cases(path: str | Path) -> list[ContractCase]:
     return cases
 
 
-def run_contract(context, cases: list[ContractCase], *, depth: int = 3) -> LayerResult:
+def run_contract(
+    context,
+    cases: list[ContractCase],
+    *,
+    depth: int = 3,
+    source_root: str | Path | None = None,
+) -> LayerResult:
     """Measure symbol location, caller tracing and index freshness."""
     from ...derived_context import analyze_contract_risk
 
@@ -143,7 +149,7 @@ def run_contract(context, cases: list[ContractCase], *, depth: int = 3) -> Layer
             }
         )
 
-    metrics = (
+    metric_list: list[Metric] = [
         Metric(
             "symbol_locatable",
             ratio(located, len(cases)),
@@ -168,17 +174,32 @@ def run_contract(context, cases: list[ContractCase], *, depth: int = 3) -> Layer
             hard=True,
             detail="每个有调用方的符号都给出契约风险",
         ),
-    )
+    ]
+
+    index_fresh: bool | None = None
+    if source_root is not None:
+        index_fresh = bool(context.source_current(Path(source_root)))
+        metric_list.append(
+            Metric(
+                "index_freshness",
+                1.0 if index_fresh else 0.0,
+                1.0,
+                HIGHER,
+                hard=True,
+                detail="代码索引与当前源码一致" if index_fresh else "代码索引已过期（源码已变更）",
+            )
+        )
 
     return LayerResult(
         layer=LAYER_ID,
         title=TITLE,
-        metrics=metrics,
+        metrics=tuple(metric_list),
         details={
             "cases": details,
             "nodes": len(context.nodes),
             "edges": len(context.edges),
             "source_fingerprint": context.source_fingerprint,
+            **({"index_fresh": index_fresh} if index_fresh is not None else {}),
         },
         notes=("本层度量结构图本身，不度量事实层。",),
     )

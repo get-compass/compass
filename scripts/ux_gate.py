@@ -11,7 +11,7 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ALLOWLIST = Path(__file__).resolve().with_name("ux_gate_allowlist.json")
-SCAN_SUFFIXES = {".py", ".js", ".html", ".css"}
+SCAN_SUFFIXES = {".py", ".js", ".mjs", ".html", ".css"}
 EXTRA_COPY_FILES = (
     "README.md",
     "README_EN.md",
@@ -256,7 +256,14 @@ def run_gate(repo_root: Path = REPO_ROOT, allowlist_path: Path | None = None) ->
     else:
         errors.append("[missing-file] src/project_compass/web/mcp_app.html not found")
 
-    for js_or_html, label in ((app_js_path, "web/app.js"), (index_html_path, "web/index.html")):
+    sidecar_main_path = (
+        src_root / "antigravity_plugin" / "compass" / "sidecars" / "compass_board" / "main.mjs"
+    )
+    for js_or_html, label in (
+        (app_js_path, "web/app.js"),
+        (index_html_path, "web/index.html"),
+        (sidecar_main_path, "antigravity_plugin/compass/sidecars/compass_board/main.mjs"),
+    ):
         if not js_or_html.exists():
             continue
         sanitized = _strip_js_comments_and_strings(js_or_html.read_text(encoding="utf-8"))

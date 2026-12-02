@@ -3094,8 +3094,8 @@ button:disabled {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  body[data-layer="overview"][data-work-mode="solo"][data-workbench-view="list"] .editorial-grid > .stage-column {
-    order: -1;
+  .side-note {
+    display: none;
   }
 
   body[data-layer="overview"][data-work-mode="solo"][data-workbench-view="mindmap"] .metrics {
@@ -3116,24 +3116,21 @@ button:disabled {
   }
 
   .metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 
   .metric {
-    border-bottom: 1px solid var(--line-strong);
-  }
-
-  .metric:nth-child(2n) {
-    border-right: none;
-  }
-
-  .metric:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
-    border-right: none;
+    padding: 6px 6px;
+    gap: 1px;
     border-bottom: none;
-    flex-direction: row;
-    justify-content: space-between;
-    align-items: baseline;
+  }
+
+  .metric-value {
+    font-size: 1.05rem;
+  }
+
+  .metric-label {
+    font-size: 0.75rem;
   }
 }
 
@@ -3282,15 +3279,58 @@ button:disabled {
     min-height: 44px;
   }
 
-  .solo-workbench-bar,
-  .quick-note-bar {
+  .hero {
+    padding: 8px 12px;
+    gap: 6px;
+  }
+
+  .hero h1 {
+    margin: 2px 0;
+    font-size: 1.25rem;
+  }
+
+  .hero-copy {
+    font-size: 0.8rem;
+  }
+
+  .toolbar {
+    gap: 8px;
+    padding-bottom: 8px;
+  }
+
+  .toolbar-note {
+    display: none;
+  }
+
+  .solo-workbench-bar {
     flex-direction: column;
     align-items: stretch;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .quick-note-bar {
+    flex: 0 0 auto;
+    width: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
   }
 
   .quick-note-bar select,
-  .quick-note-bar input[type="text"],
-  .quick-note-bar button[type="submit"],
+  .quick-note-bar button[type="submit"] {
+    min-height: 44px;
+    flex: 0 0 auto;
+    width: auto;
+  }
+
+  .quick-note-bar input[type="text"] {
+    min-height: 44px;
+    flex: 1 1 180px;
+    width: auto;
+  }
+
   .workbench-view-btn,
   .solo-signer-input {
     min-height: 44px;

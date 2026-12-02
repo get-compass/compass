@@ -32,6 +32,7 @@ def build_sidecar_server(
     workspace_root: str | Path | None = None,
     sidecar_internal_secret: str | None = None,
     activity_callback: Callable[[], None] | None = None,
+    defer_intake: bool = False,
 ) -> DashboardHTTPServer:
     """Create a full Compass DashboardHTTPServer bound to ``project_path`` with cold-start doc bootstrap."""
     resolved = parse_workspace_uri(project_path)
@@ -49,8 +50,11 @@ def build_sidecar_server(
         )
     ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else (resolved / ".project-memory")
     ws = ProjectWorkspace(ws_root, resolved)
-    events, _ = cold_start_bootstrap_workspace(ws)
-    confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
+    if ws.exists():
+        events, confirmed, history, fact_reviews = ws.load_full_state()
+    else:
+        events, _ = cold_start_bootstrap_workspace(ws)
+        confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
     review_cb, confirmed, history, fact_reviews = _review_callback(
         events,
         ws,
@@ -67,10 +71,15 @@ def build_sidecar_server(
         member_id=human_member,
         initial_events=events,
         include_tools=True,
+        defer_initial_bind=defer_intake,
     )
-    initial_intake_status = auto_intake.initial_status(events)
+    initial_intake_status = (
+        dict(auto_intake._last_status)
+        if defer_intake
+        else auto_intake.initial_status(events)
+    )
     derived_ctx = load_workspace_derived_context(ws)
-    return create_dashboard_server(
+    server = create_dashboard_server(
         events,
         host=host,
         port=int(port),
@@ -92,6 +101,8 @@ def build_sidecar_server(
         sidecar_internal_secret=sidecar_internal_secret,
         activity_callback=activity_callback,
     )
+    server._initial_auto_intake = auto_intake
+    return server
 
 
 def _remove_marker_if_owned(marker: Path, *, port: int) -> None:
@@ -146,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace_root=args.workspace_root,
         sidecar_internal_secret=secret,
         activity_callback=touch_activity,
+        defer_intake=bool(args.sidecar_child),
     )
     actual_port = int(server.server_address[1])
 
@@ -167,6 +179,9 @@ def main(argv: list[str] | None = None) -> int:
         watcher = threading.Thread(target=watch_parent_stdin, daemon=True)
         watcher.start()
         print(json.dumps({"port": actual_port, "pid": os.getpid()}), flush=True)
+        initial_auto_intake = getattr(server, "_initial_auto_intake", None)
+        if not server.sample_mode and initial_auto_intake is not None and server.dashboard_project_path:
+            server.start_deferred_intake_sync(initial_auto_intake, server.dashboard_project_path)
         try:
             server.serve_forever()
         finally:

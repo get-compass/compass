@@ -225,19 +225,33 @@ class ProjectWorkspace:
             self._write_state(record)
             return self.state_path
 
+    def _parse_review_state(
+        self, record: dict[str, Any]
+    ) -> tuple[list[EvidenceRelation], list[dict[str, Any]], list[dict[str, Any]]]:
+        raw_relations = record.get("confirmed_relations", [])
+        raw_history = record.get("review_history", [])
+        raw_fact_reviews = record.get("fact_reviews", [])
+        if not isinstance(raw_relations, list) or not isinstance(raw_history, list) or not isinstance(raw_fact_reviews, list):
+            raise ValueError(f"invalid ProjectCompass review state: {self.state_path}")
+        return (
+            [EvidenceRelation.from_dict(value) for value in raw_relations],
+            [dict(item) for item in raw_history],
+            [dict(item) for item in raw_fact_reviews],
+        )
+
     def load_review_state(self) -> tuple[list[EvidenceRelation], list[dict[str, Any]], list[dict[str, Any]]]:
         with path_lock(self.state_path):
+            return self._parse_review_state(self._read_state())
+
+    def load_full_state(
+        self,
+    ) -> tuple[list[EvidenceEvent], list[EvidenceRelation], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Load events and review state in a single path_lock and single JSON read."""
+        with path_lock(self.state_path):
             record = self._read_state()
-            raw_relations = record.get("confirmed_relations", [])
-            raw_history = record.get("review_history", [])
-            raw_fact_reviews = record.get("fact_reviews", [])
-            if not isinstance(raw_relations, list) or not isinstance(raw_history, list) or not isinstance(raw_fact_reviews, list):
-                raise ValueError(f"invalid ProjectCompass review state: {self.state_path}")
-            return (
-                [EvidenceRelation.from_dict(value) for value in raw_relations],
-                [dict(item) for item in raw_history],
-                [dict(item) for item in raw_fact_reviews],
-            )
+            events = EvidenceStore([EvidenceEvent.from_dict(value) for value in record["events"]]).list()
+            confirmed_relations, review_history, fact_reviews = self._parse_review_state(record)
+            return events, confirmed_relations, review_history, fact_reviews
 
     def _read_state(self) -> dict[str, Any]:
         if not self.exists():

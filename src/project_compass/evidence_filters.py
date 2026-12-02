@@ -21,10 +21,36 @@ else:
 SENSITIVE = re.compile(
     r"配对码|API.?KEY|Bearer\s|sk-[A-Za-z0-9]|密码|私钥|<environment_context>|<system-reminder>"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:Authorization|Cookie|Set-Cookie)\s*[:=]"
-    r"|(?<![A-Z0-9_])(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN"
-    r"|[A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|SECRET_KEY))\s*['\"]?\s*[:=]",
+    r"|(?<![A-Z0-9_])(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN)\s*['\"]?\s*[:=]"
+    r"|(?:PASSWORD|PASSWD|TOKEN|SECRET|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|SECRET_KEY)\s*['\"]?\s*[:=]",
     re.I,
 )
+
+_SENSITIVE_ASSIGN_MARKERS = ("passw", "token", "secret", "cookie", "authorization", "aws_")
+_SENSITIVE_LITERAL_MARKERS = (
+    "api",
+    "bearer",
+    "sk-",
+    "配对码",
+    "密码",
+    "私钥",
+    "<environment_context>",
+    "<system-reminder>",
+    "private key",
+)
+
+
+def has_sensitive_text(text: str) -> bool:
+    """Fast O(N) substring precheck before evaluating the SENSITIVE regex."""
+    if not text:
+        return False
+    lowered = text.lower()
+    if (":" in text or "=" in text) and any(marker in lowered for marker in _SENSITIVE_ASSIGN_MARKERS):
+        if SENSITIVE.search(text) is not None:
+            return True
+    if any(marker in lowered for marker in _SENSITIVE_LITERAL_MARKERS):
+        return SENSITIVE.search(text) is not None
+    return False
 
 NON_PUBLIC_RECORD_KINDS = frozenset({"fact_proposal", "file_observation"})
 DOCUMENT_RECORD_KINDS = frozenset({"file_snapshot", "file_unavailable", "git_commit"})

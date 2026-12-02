@@ -231,6 +231,8 @@ class AnswerScore:
     cited_known_evidence: bool
     cited_unknown_evidence: tuple[str, ...]
     detail: str = ""
+    cited_evidence_ids: tuple[str, ...] = ()
+    has_citation: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -242,6 +244,8 @@ class AnswerScore:
             "violated_terms": list(self.violated_terms),
             "cited_known_evidence": self.cited_known_evidence,
             "cited_unknown_evidence": list(self.cited_unknown_evidence),
+            "cited_evidence_ids": list(self.cited_evidence_ids),
+            "has_citation": self.has_citation,
             "detail": self.detail,
         }
 
@@ -254,11 +258,13 @@ def score_answer(
     question: GoldQuestion,
     *,
     known_evidence_ids: set[str] | None = None,
+    require_citation: bool = False,
 ) -> AnswerScore:
     """Judge one answer with fixed rules, never with model taste.
 
     An answer is correct when it covers every required term, breaks no
-    forbidden term and does not cite evidence that does not exist.
+    forbidden term and does not cite evidence that does not exist (and cites
+    at least one evidence ID when ``require_citation=True``).
     """
     text = answer or ""
     covered = tuple(term for term in question.required_terms if normalize(term) in normalize(text))
@@ -267,11 +273,13 @@ def score_answer(
     cited = tuple(sorted(set(_EVIDENCE_TOKEN.findall(text))))
     known = known_evidence_ids if known_evidence_ids is not None else set(question.evidence_ids)
     unknown = tuple(item for item in cited if item not in known)
+    has_citation = bool(cited)
+    citation_ok = (not unknown) and (has_citation or not require_citation)
     accepted = bool(question.accepted_answers) and any(
         normalize(candidate) in normalize(text) for candidate in question.accepted_answers
     )
-    correct = not missing and not violated and not unknown
-    detail = "accepted-answer" if accepted else ("rule-match" if correct else "rule-miss")
+    correct = not missing and not violated and citation_ok
+    detail = "accepted-answer" if accepted else ("rule-match" if correct else ("missing-citation" if (require_citation and not has_citation) else "rule-miss"))
     return AnswerScore(
         question_id=question.id,
         scope=question.scope,
@@ -279,9 +287,11 @@ def score_answer(
         covered_terms=covered,
         missing_terms=missing,
         violated_terms=violated,
-        cited_known_evidence=not unknown,
+        cited_known_evidence=citation_ok,
         cited_unknown_evidence=unknown,
         detail=detail,
+        cited_evidence_ids=cited,
+        has_citation=has_citation,
     )
 
 

@@ -47,6 +47,7 @@ _ALLOWED_HINT_CATEGORIES = frozenset({
     "盲区预警",
 })
 _WARN_CATEGORIES = frozenset({"偏航提醒", "风险提示", "未验前提", "盲区预警"})
+_CRITICAL_LOCAL_HINT_CATEGORIES = frozenset({"风险提示", "未验前提", "盲区预警"})
 _PREMISE_RISK_LEVEL = {"invalidated": 0, "unverified": 1}
 
 
@@ -466,9 +467,10 @@ def build_local_agent_hints(state: dict[str, Any]) -> list[dict[str, Any]]:
 class AsyncHintCache:
     """Thread-safe revision-keyed cache computing rate-limited async LLM Agent hints."""
 
-    def __init__(self, *, cooldown_sec: float = 60.0) -> None:
+    def __init__(self, *, cooldown_sec: float = 60.0, enable_llm: bool = True) -> None:
         self._lock = Lock()
         self._cooldown_sec = max(0.0, float(cooldown_sec))
+        self._enable_llm = bool(enable_llm)
         self._done: dict[str, dict[str, Any] | None] = {}
         self._done_by_snap: dict[str, dict[str, Any] | None] = {}
         self._inflight: set[str] = set()
@@ -496,7 +498,7 @@ class AsyncHintCache:
     ) -> tuple[list[dict[str, Any]], int]:
         local_hints = build_local_agent_hints(state)
         evidence_count = int((state.get("project") or {}).get("evidence_count") or 0)
-        if sample_mode or evidence_count == 0 or not revision:
+        if not self._enable_llm or sample_mode or evidence_count == 0 or not revision:
             return local_hints[:3], 0
 
         with self._lock:
@@ -534,7 +536,8 @@ class AsyncHintCache:
                 and (now_mono - self._last_spawn_mono) < self._cooldown_sec
             )
             if within_cooldown or revision in self._inflight or snap_key in self._inflight:
-                return self._merge_hints(local_hints, self._last_llm_hint), generation
+                # Never re-inject stale _last_llm_hint onto a newer revision/snapshot
+                return local_hints[:3], generation
             self._inflight.add(revision)
             self._inflight.add(snap_key)
             self._last_spawn_mono = now_mono
@@ -557,6 +560,24 @@ class AsyncHintCache:
     def _merge_hints(local_hints: list[dict[str, Any]], llm_hint: dict[str, Any] | None) -> list[dict[str, Any]]:
         if not llm_hint:
             return local_hints[:3]
+        critical_local = [
+            item for item in local_hints
+            if str(item.get("category") or "") in _CRITICAL_LOCAL_HINT_CATEGORIES
+        ]
+        if critical_local:
+            kept_local = local_hints[:3] if len(critical_local) >= 3 else critical_local + [
+                item for item in local_hints if item not in critical_local
+            ]
+            if len(critical_local) >= 3:
+                return critical_local[:3]
+            merged = list(critical_local)
+            merged.append(llm_hint)
+            for item in kept_local:
+                if item not in merged:
+                    merged.append(item)
+                if len(merged) >= 3:
+                    break
+            return merged[:3]
         merged = [llm_hint]
         merged.extend(local_hints[:2])
         return merged[:3]
