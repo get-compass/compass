@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
+from collections import Counter
+from datetime import datetime
 from hashlib import sha1
+from pathlib import Path
 import re
 
 from .activity_stream import build_session_activity_stream
@@ -20,12 +22,20 @@ from .evidence_filters import (
     parse_iso_timestamp,
     resolve_member_id,
 )
-from .evidence_linking import build_evidence_index, build_requested_evidence_relations
+from .evidence_linking import (
+    DeterministicLinkProvider,
+    _classification,
+    _explicit_ids,
+    _preview,
+    build_evidence_index,
+    build_requested_evidence_relations,
+    command_context,
+)
 from .derived_context import DerivedContext
 from .fact_engine import derive_facts
 from .limits import MAX_DASHBOARD_VISIBLE_EDGES, MAX_DASHBOARD_VISIBLE_NODES
 from .llm_connector import public_llm_status
-from .models import EvidenceEvent, EvidenceRelation
+from .models import EvidenceCatalogEntry, EvidenceEvent, EvidenceRelation, EvidenceRelationStatus, FactKind
 from .projections import build_views
 from .text_summary import (
     clean_display_text,
@@ -590,6 +600,27 @@ def build_dashboard_state(
     *, session_members=None, derived_context: DerivedContext | None = None,
 ) -> dict:
     """Build the read-only state consumed by the personal/team dashboard."""
+    state, _ = _build_dashboard_state_with_meta(
+        events,
+        project_path=project_path,
+        confirmed_relations=confirmed_relations,
+        review_history=review_history,
+        fact_reviews=fact_reviews,
+        session_members=session_members,
+        derived_context=derived_context,
+    )
+    return state
+
+
+def _build_dashboard_state_with_meta(
+    events: list[EvidenceEvent],
+    project_path: str | None = None,
+    confirmed_relations: list[EvidenceRelation] | tuple[EvidenceRelation, ...] = (),
+    review_history: list[dict] | tuple[dict, ...] = (),
+    fact_reviews: list[dict] | tuple[dict, ...] = (),
+    *, session_members=None, derived_context: DerivedContext | None = None,
+) -> tuple[dict, dict]:
+    """Internal dashboard projection builder also returning incremental reducer metadata."""
     facts = derive_facts(events)
     latest_review_by_fact: dict[str, dict] = {}
     for review in [*fact_reviews, *review_history]:
@@ -862,7 +893,360 @@ def build_dashboard_state(
         **index_payload,
     }
     state["agent_hints"] = build_local_agent_hints(state)
-    return state
+    fact_evidence_ids = {eid for fact in facts for eid in fact.evidence_ids}
+    exec_tail = [ev for ev in events if ev.kind in {"test_result", "command_execution", "tool_result"}][-200:]
+    exec_tail_exit_flags = [
+        bool(isinstance(ev.metadata, dict) and type(ev.metadata.get("exit_code")) is int)
+        for ev in exec_tail
+    ]
+    has_unaccepted_assumption = any(
+        f.get("kind") == "assumption" and f.get("status") != "accepted"
+        for f in (views["team"].get("facts") or ())
+    )
+    meta = {
+        "facts": facts,
+        "latest_dt_by_owner": latest_dt_by_owner,
+        "activity_by_owner": activity,
+        "fact_evidence_ids": fact_evidence_ids,
+        "has_unaccepted_assumption": has_unaccepted_assumption,
+        "exec_tail_exit_flags": exec_tail_exit_flags,
+        "relation_keys": {
+            (rel.get("fact_id"), rel.get("evidence_id"))
+            for rel in index_payload.get("candidate_relations", ())
+            if rel.get("fact_id") and rel.get("evidence_id")
+        },
+        "fact_sessions": [
+            fact.session_id
+            or next((events_by_id[eid].session_id for eid in fact.evidence_ids if eid in events_by_id), None)
+            for fact in facts
+        ],
+    }
+    return state, meta
+
+
+class ProjectionReducer:
+    """KV-cache-style incremental state projector for append-only tool event streams."""
+
+    def __init__(self) -> None:
+        self._last_mode = "empty"
+        self.reset()
+
+    def reset(self) -> None:
+        self._base_state: dict | None = None
+        self._prefix_len = 0
+        self._prefix_obj_ids: tuple[tuple[int, str, int, int], ...] = ()
+        self._context_key: tuple | None = None
+        self._meta: dict = {}
+
+    @staticmethod
+    def _event_stamps(events: list[EvidenceEvent]) -> tuple[tuple[int, str, int, int], ...]:
+        return tuple(
+            (id(ev), ev.id, len(ev.content), len(ev.metadata) if isinstance(ev.metadata, dict) else 0)
+            for ev in events
+        )
+
+    @staticmethod
+    def _review_sig(confirmed_relations, review_history, fact_reviews) -> tuple:
+        return (
+            tuple(getattr(rel, "id", str(rel)) for rel in confirmed_relations),
+            tuple(
+                (r.get("fact_id"), r.get("action"), r.get("observed_at"), r.get("reviewer"))
+                for r in review_history
+            ),
+            tuple(
+                (r.get("fact_id"), r.get("action"), r.get("observed_at"), r.get("reviewer"))
+                for r in fact_reviews
+            ),
+        )
+
+    def _can_apply_delta(
+        self,
+        events: list[EvidenceEvent],
+        delta: list[EvidenceEvent],
+        *,
+        session_members=None,
+        derived_context: DerivedContext | None,
+    ) -> bool:
+        if not delta or self._base_state is None or self._base_state.get("evidence_requests"):
+            return False
+        facts_evidence_ids = self._meta.get("fact_evidence_ids") or ()
+        has_assumption = bool(self._meta.get("has_unaccepted_assumption"))
+        tail_flags = self._meta.get("exec_tail_exit_flags") or ()
+        prev_evidence = self._base_state.get("evidence") or []
+        prev_personal = self._base_state.get("personal") or {}
+        prev_count = len(prev_evidence)
+        # Keep excerpt_limit (2000 vs 500) invariant by only crossing dense threshold via full build.
+        if prev_count <= 400 < prev_count + len(delta):
+            return False
+        new_tool_results = 0
+        for ev in delta:
+            if ev.kind not in {"tool_call", "tool_result"} or ev.id in facts_evidence_ids:
+                return False
+            if resolve_member_id(ev, session_members=session_members, route_documents=True) not in prev_personal:
+                return False
+            meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+            if meta.get("facts") or "step_index" in meta or type(meta.get("exit_code")) is int:
+                return False
+            if ev.kind == "tool_result":
+                new_tool_results += 1
+            if derived_context is not None:
+                raw_ref = meta.get("source_ref")
+                if isinstance(raw_ref, str) and raw_ref.strip():
+                    return False
+                if ".py" in ev.content or "`" in ev.content:
+                    return False
+        if has_assumption and new_tool_results > 0:
+            evicted = len(tail_flags) + new_tool_results - 200
+            if evicted > 0 and any(tail_flags[:evicted]):
+                return False
+        return True
+
+    def compute(
+        self,
+        events: list[EvidenceEvent],
+        project_path: str | None = None,
+        confirmed_relations: list[EvidenceRelation] | tuple[EvidenceRelation, ...] = (),
+        review_history: list[dict] | tuple[dict, ...] = (),
+        fact_reviews: list[dict] | tuple[dict, ...] = (),
+        *,
+        session_members=None,
+        derived_context: DerivedContext | None = None,
+    ) -> dict:
+        session_key = tuple(sorted((session_members or {}).items()))
+        ctx_key = (
+            project_path,
+            session_key,
+            id(derived_context),
+            self._review_sig(confirmed_relations, review_history, fact_reviews),
+        )
+        prefix_len = self._prefix_len
+        prefix_matches = (
+            self._base_state is not None
+            and ctx_key == self._context_key
+            and len(events) >= prefix_len
+            and self._event_stamps(events[:prefix_len]) == self._prefix_obj_ids
+        )
+        if prefix_matches and len(events) == prefix_len:
+            self._last_mode = "hit"
+            return dict(self._base_state)  # type: ignore[arg-type]
+
+        if prefix_matches:
+            delta = events[prefix_len:]
+            if self._can_apply_delta(events, delta, session_members=session_members, derived_context=derived_context):
+                return self._apply_delta(events, delta, session_members=session_members)
+
+        state, meta = _build_dashboard_state_with_meta(
+            events,
+            project_path=project_path,
+            confirmed_relations=confirmed_relations,
+            review_history=review_history,
+            fact_reviews=fact_reviews,
+            session_members=session_members,
+            derived_context=derived_context,
+        )
+        self._last_mode = "full"
+        self._base_state = state
+        self._prefix_len = len(events)
+        self._prefix_obj_ids = self._event_stamps(events)
+        self._context_key = ctx_key
+        self._meta = meta
+        return state
+
+    def _apply_delta(self, events: list[EvidenceEvent], delta: list[EvidenceEvent], *, session_members=None) -> dict:
+        base = self._base_state
+        assert base is not None
+        facts = self._meta["facts"]
+        fact_sessions = self._meta["fact_sessions"]
+        task_counts = Counter(
+            (fact.author, sess)
+            for fact, sess in zip(facts, fact_sessions)
+            if fact.kind is FactKind.TASK
+        )
+        relation_keys: set[tuple[str, str]] = set(self._meta["relation_keys"])
+        deterministic = DeterministicLinkProvider()
+        new_candidates: list[dict] = []
+        links_by_ev: dict[str, list[str]] = {}
+        new_cand_counts: dict[str, int] = {}
+
+        for ev in delta:
+            ev_explicit = _explicit_ids(ev)
+            ev_folded = ev.content.casefold()
+            for fact, fact_session in zip(facts, fact_sessions):
+                if fact.kind is FactKind.TASK and ev.kind == "tool_result" and task_counts[(fact.author, fact_session)] != 1:
+                    same_session_eligible = False
+                else:
+                    same_session_eligible = True
+                needle = fact.value.casefold() if fact.value else ""
+                if not (
+                    fact.id in ev_explicit
+                    or ev.id in fact.evidence_ids
+                    or (needle and needle in ev_folded)
+                    or (same_session_eligible and fact.kind is FactKind.TASK and ev.kind == "tool_result")
+                ):
+                    continue
+                target_fact = fact
+                if target_fact.session_id is None and fact_session is not None:
+                    from dataclasses import replace as dc_replace
+                    target_fact = dc_replace(target_fact, session_id=fact_session)
+                suggestion = deterministic.suggest(
+                    target_fact,
+                    ev,
+                    explicit_ids=ev_explicit,
+                    content_folded=ev_folded,
+                    value_folded=needle,
+                )
+                if suggestion is None:
+                    continue
+                key = (fact.id, ev.id)
+                if key in relation_keys:
+                    continue
+                relation_keys.add(key)
+                rel_dict = EvidenceRelation(
+                    id=f"relation-{fact.id}-{ev.id}",
+                    fact_id=fact.id,
+                    evidence_id=ev.id,
+                    relation="supports",
+                    status=EvidenceRelationStatus.CANDIDATE,
+                    method=suggestion.method,
+                    score=suggestion.score,
+                    basis=suggestion.basis,
+                ).to_dict()
+                new_candidates.append(rel_dict)
+                links_by_ev.setdefault(ev.id, []).append(fact.id)
+                new_cand_counts[fact.id] = new_cand_counts.get(fact.id, 0) + 1
+
+        prev_evidence = base["evidence"]
+        new_evidence = list(prev_evidence)
+        old_dense = len(prev_evidence) > 400
+        new_total = len(prev_evidence) + len(delta)
+        dense_catalog = new_total > 400
+        old_cutoff = max(0, len(prev_evidence) - 120) if old_dense else 0
+        new_cutoff = max(0, new_total - 120) if dense_catalog else 0
+        excerpt_limit = 500 if dense_catalog else 2000
+        tool_kinds = {"tool_call", "tool_result"}
+
+        if dense_catalog and new_cutoff > old_cutoff:
+            for idx in range(old_cutoff, min(new_cutoff, len(new_evidence))):
+                old_item = new_evidence[idx]
+                if old_item.get("kind") in tool_kinds and "search_excerpt" in old_item:
+                    trimmed = dict(old_item)
+                    trimmed.pop("search_excerpt", None)
+                    new_evidence[idx] = trimmed
+
+        personal = dict(base["personal"])
+        team = dict(base["team"])
+        team_eids = set(team.get("evidence_ids") or ())
+        activity = {k: dict(v) for k, v in self._meta["activity_by_owner"].items()}
+        latest_dt_by_owner: dict[str, datetime] = dict(self._meta["latest_dt_by_owner"])
+
+        for offset, ev in enumerate(delta):
+            ev_idx = len(prev_evidence) + offset
+            owner = resolve_member_id(ev, session_members=session_members, route_documents=True)
+            owner_view = dict(personal[owner])
+            owner_view["evidence_ids"] = sorted({*owner_view.get("evidence_ids", ()), ev.id})
+            personal[owner] = owner_view
+            team_eids.add(ev.id)
+
+            act_item = activity.setdefault(
+                owner,
+                {
+                    "member_id": owner,
+                    "event_count": 0,
+                    "last_event_at": None,
+                    "last_event_kind": None,
+                    "last_event_preview": "",
+                    "last_event_id": None,
+                },
+            )
+            act_item["event_count"] += 1
+            ev_dt = as_utc_timestamp(ev.observed_at)
+            prev_dt = latest_dt_by_owner.get(owner)
+            if prev_dt is None or ev_dt >= prev_dt:
+                latest_dt_by_owner[owner] = ev_dt
+                act_item.update(
+                    last_event_at=ev.observed_at.isoformat(),
+                    last_event_kind=ev.kind,
+                    last_event_preview=ev.content[:160],
+                    last_event_id=ev.id,
+                )
+
+            cmd_ctx = command_context(ev)
+            cat_dict = EvidenceCatalogEntry(
+                id=ev.id,
+                kind=ev.kind,
+                author=ev.author,
+                observed_at=ev.observed_at,
+                source_ref=ev.metadata.get("source_ref") if isinstance(ev.metadata, dict) else None,
+                content_preview=_preview(ev.content),
+                candidate_fact_ids=tuple(sorted(set(links_by_ev.get(ev.id, ())))),
+                confirmed_fact_ids=(),
+                classification=_classification(ev),
+                **cmd_ctx,
+            ).to_dict()
+            if not (dense_catalog and ev.kind in tool_kinds and ev_idx < new_cutoff):
+                if not is_platform_control(ev.content, kind=ev.kind) and not has_sensitive_text(ev.content):
+                    cat_dict["search_excerpt"] = ev.content[:excerpt_limit]
+            new_evidence.append(cat_dict)
+
+        team["evidence_ids"] = sorted(team_eids)
+        project = dict(base["project"])
+        project["evidence_count"] = int(project.get("evidence_count") or 0) + len(delta)
+
+        review_queue = base["team_review_queue"]
+        if new_cand_counts:
+            review_queue = [
+                {**item, "candidate_relation_count": int(item.get("candidate_relation_count") or 0) + new_cand_counts[item["fact_id"]]}
+                if item.get("fact_id") in new_cand_counts
+                else item
+                for item in review_queue
+            ]
+
+        candidate_relations = [*base["candidate_relations"], *new_candidates]
+        if new_candidates and len(facts) > 1:
+            fact_order = {fact.id: i for i, fact in enumerate(facts)}
+            ev_order = {entry["id"]: i for i, entry in enumerate(new_evidence)}
+            candidate_relations.sort(
+                key=lambda rel: (fact_order.get(rel.get("fact_id", ""), 0), ev_order.get(rel.get("evidence_id", ""), 0))
+            )
+
+        state = dict(base)
+        state["project"] = project
+        state["personal"] = personal
+        state["team"] = team
+        state["evidence"] = new_evidence
+        state["candidate_relations"] = candidate_relations
+        state["team_review_queue"] = review_queue
+        state["personal_activity"] = sorted(activity.values(), key=lambda item: item["member_id"])
+        state["activity_stream"] = build_session_activity_stream(events, session_members=session_members)
+        state["llm_status"] = public_llm_status()
+        state["agent_hints"] = build_local_agent_hints(state)
+
+        self._last_mode = "delta"
+        self._base_state = state
+        self._prefix_len = len(events)
+        self._prefix_obj_ids = self._event_stamps(events)
+        self._meta["activity_by_owner"] = activity
+        self._meta["latest_dt_by_owner"] = latest_dt_by_owner
+        self._meta["relation_keys"] = relation_keys
+        new_tr_count = sum(1 for ev in delta if ev.kind == "tool_result")
+        if new_tr_count > 0:
+            prev_flags = list(self._meta.get("exec_tail_exit_flags") or ())
+            self._meta["exec_tail_exit_flags"] = (prev_flags + [False] * new_tr_count)[-200:]
+        return state
+
+    @staticmethod
+    def verify_parity(inc_state: dict, full_state: dict) -> list[str]:
+        """Return mismatched top-level key paths between incremental and full states."""
+        mismatches: list[str] = []
+        all_keys = sorted(set(inc_state.keys()) | set(full_state.keys()))
+        for key in all_keys:
+            if key not in inc_state:
+                mismatches.append(f"missing_in_inc:{key}")
+            elif key not in full_state:
+                mismatches.append(f"missing_in_full:{key}")
+            elif inc_state[key] != full_state[key]:
+                mismatches.append(f"diff:{key}")
+        return mismatches
 
 
 def build_mindmap_tree(state: dict, *, max_nodes: int = 12) -> dict:

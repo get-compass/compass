@@ -39,6 +39,8 @@ TOOL_DEFINITIONS = [
             "type": "object",
             "properties": {
                 "refresh": {"type": "boolean", "description": "Refresh compact context cache"},
+                "since_etag": {"type": "string", "description": "Previous prefix_etag for compact delta."},
+                "focus_files": {"type": "array", "items": {"type": "string"}, "description": "Target files (<=8) for AST risk card."},
                 **_ROUTING_PROPERTIES,
             },
         },
@@ -392,7 +394,11 @@ class ProjectCompassMCPServer:
                         if "project_id" not in args:
                             args["project_id"] = target_adapter.context.project_id
 
-                if name == "project_context":
+                has_custom_ctx_args = bool(
+                    name == "project_context"
+                    and (args.get("since_etag") or args.get("context_etag") or args.get("focus_files"))
+                )
+                if name == "project_context" and not has_custom_ctx_args:
                     target_ws = getattr(target_adapter, "workspace", None)
                     target_sig = (
                         target_ws.state_stat_signature()
@@ -454,7 +460,7 @@ class ProjectCompassMCPServer:
                         allow_daemon=self._enable_ui_daemon,
                         opened_urls=self._opened_browser_urls,
                     )
-                if name == "project_context":
+                if name == "project_context" and not has_custom_ctx_args:
                     target_ws = getattr(target_adapter, "workspace", None)
                     new_sig = (
                         target_ws.state_stat_signature()

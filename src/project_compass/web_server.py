@@ -164,6 +164,15 @@ def _stat_sig(path: Path) -> tuple[int, int] | None:
         return None
 
 
+def _workspace_state_stat_sig(project_dir: Path) -> tuple[int, int, int, int, int, int] | None:
+    state_sig = _stat_sig(project_dir / "state.json")
+    if state_sig is None:
+        return None
+    wal_sig = _stat_sig(project_dir / "events.wal.jsonl") or (0, 0)
+    cold_sig = _stat_sig(project_dir / "events.cold.tools.jsonl") or (0, 0)
+    return (state_sig[0], state_sig[1], wal_sig[0], wal_sig[1], cold_sig[0], cold_sig[1])
+
+
 def _code_index_stat_signature(ws) -> tuple[int, int] | None:
     if ws is None:
         return None
@@ -195,7 +204,7 @@ def load_dashboard_state_cache_from_paths(ws_root: Path, project_path: Path) -> 
         resolved_project = Path(project_path).expanduser().resolve()
         project_id = hashlib.sha1(str(resolved_project).encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
         project_dir = Path(ws_root).expanduser().resolve() / "projects" / project_id
-        state_sig = _stat_sig(project_dir / "state.json")
+        state_sig = _workspace_state_stat_sig(project_dir)
         if state_sig is None:
             return None
         cache_path = project_dir / _DASHBOARD_CACHE_FILENAME
@@ -1209,6 +1218,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             self._first_state_served.set()
         self._cached_revision_stamp = None
         self._cached_revision_hex = None
+        self._rev_prefix_keys: list[tuple[int, str, int, int, int]] = []
+        self._rev_prefix_hasher = None
+        self._projection_reducer = None
         self._event_dict_cache: dict[tuple[int, int, int], tuple[str, int, dict]] = {}
         self._cached_derived_current: bool | None = None
         self._last_derived_check_mono: float = 0.0
@@ -1273,6 +1285,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._cache_write_seq += 1
         if clear_event_dicts:
             self._event_dict_cache.clear()
+            self._rev_prefix_keys.clear()
+            self._rev_prefix_hasher = None
+            if self._projection_reducer is not None:
+                self._projection_reducer.reset()
             self._cached_derived_current = None
             self._last_derived_check_mono = 0.0
         if bump_version:
@@ -1634,9 +1650,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                     result['derived_context'] = dict(result['derived_context'])
                     result['derived_context']['current'] = self.derived_context.source_current(source_path)
             else:
-                from .dashboard import build_dashboard_state
+                from .dashboard import ProjectionReducer
 
-                result = build_dashboard_state(
+                if self._projection_reducer is None:
+                    self._projection_reducer = ProjectionReducer()
+                result = self._projection_reducer.compute(
                     self.dashboard_events,
                     self.dashboard_project_path,
                     self.dashboard_confirmed_relations,
@@ -1693,8 +1711,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         if entry is None:
             raise ValueError("project not found")
         workspace = ProjectWorkspace(self.workspace_root, entry["project_path"])
-        events = workspace.load()
-        confirmed, history, reviews = workspace.load_review_state()
+        events, confirmed, history, reviews = workspace.load_full_state()
         derived_ctx = load_workspace_derived_context(workspace)
         return entry, projects, events, confirmed, history, reviews, derived_ctx
 
@@ -1779,28 +1796,32 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         )
         if stamp == self._cached_revision_stamp and self._cached_revision_hex is not None:
             return self._cached_revision_hex
-        if len(self._event_dict_cache) > 8192:
-            self._event_dict_cache.clear()
-        event_dicts = []
-        for event in self.dashboard_events:
-            ev_key = (
-                id(event),
-                len(event.metadata),
-                len(event.metadata.get('facts') or ()) if isinstance(event.metadata, dict) else 0,
-            )
-            cached_entry = self._event_dict_cache.get(ev_key)
-            if cached_entry is not None and cached_entry[0] == event.id and cached_entry[1] == len(event.content):
-                event_dicts.append(cached_entry[2])
-            else:
-                encoded = event.to_dict()
-                self._event_dict_cache[ev_key] = (event.id, len(event.content), encoded)
-                event_dicts.append(encoded)
-        value={'events': event_dicts,
-            'reviews': self.dashboard_fact_reviews, 'history': self.dashboard_review_history,
-            'relations': [relation.to_dict() for relation in self.dashboard_confirmed_relations]}
-        if self.reason_preview:value['reason_preview']=self.reason_preview.revision
-        if derived_current is not None:value['source_current']=derived_current
-        digest = hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
+        current_keys = [
+            (id(ev), ev.id, len(ev.content), len(ev.metadata), len(ev.metadata.get('facts') or ()) if isinstance(ev.metadata, dict) else 0)
+            for ev in self.dashboard_events
+        ]
+        prefix_len = 0
+        if self._rev_prefix_hasher is not None and len(current_keys) >= len(self._rev_prefix_keys):
+            if current_keys[:len(self._rev_prefix_keys)] == self._rev_prefix_keys:
+                prefix_len = len(self._rev_prefix_keys)
+        hasher = self._rev_prefix_hasher.copy() if (prefix_len > 0 and self._rev_prefix_hasher is not None) else hashlib.sha256()
+        for event in self.dashboard_events[prefix_len:]:
+            encoded_line = json.dumps(event.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            hasher.update(encoded_line)
+            hasher.update(b"\n")
+        self._rev_prefix_keys = current_keys
+        self._rev_prefix_hasher = hasher.copy()
+        value = {
+            'events_sha256': hasher.hexdigest(),
+            'reviews': self.dashboard_fact_reviews,
+            'history': self.dashboard_review_history,
+            'relations': [relation.to_dict() for relation in self.dashboard_confirmed_relations],
+        }
+        if self.reason_preview:
+            value['reason_preview'] = self.reason_preview.revision
+        if derived_current is not None:
+            value['source_current'] = derived_current
+        digest = hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
         self._cached_revision_stamp = stamp
         self._cached_revision_hex = digest
         return digest
