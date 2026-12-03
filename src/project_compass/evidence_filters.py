@@ -112,15 +112,22 @@ def normalize_text(text: str) -> str:
 
 def parse_iso_timestamp(value: str, *, default_tz: tzinfo | None = None) -> datetime:
     """Parse ISO-8601 timestamps safely on Python 3.10+, including trailing 'Z' and space separators."""
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value:
         raise ValueError(f"invalid ISO timestamp: {value!r}")
-    text = value.strip()
-    space_match = _DATE_SPACE_TIME_RE.match(text)
-    if space_match:
-        text = f"{space_match.group(1)}T{space_match.group(2)}"
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
+    text = value.strip() if (value[0].isspace() or value[-1].isspace()) else value
+    if not text:
+        raise ValueError(f"invalid ISO timestamp: {value!r}")
+    if " " in text:
+        space_match = _DATE_SPACE_TIME_RE.match(text)
+        if space_match:
+            text = f"{space_match.group(1)}T{space_match.group(2)}"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        if text.endswith(("Z", "z")):
+            parsed = datetime.fromisoformat(text[:-1] + "+00:00")
+        else:
+            raise
     if default_tz is not None and parsed.tzinfo is None:
         return parsed.replace(tzinfo=default_tz)
     return parsed
@@ -129,11 +136,17 @@ def parse_iso_timestamp(value: str, *, default_tz: tzinfo | None = None) -> date
 def as_utc_timestamp(value: datetime | str) -> datetime:
     """Normalize a datetime or ISO-8601 string to an aware UTC datetime."""
     if isinstance(value, datetime):
-        parsed = value
-    else:
-        parsed = parse_iso_timestamp(value, default_tz=timezone.utc)
+        tz = value.tzinfo
+        if tz is timezone.utc:
+            return value
+        if tz is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    parsed = parse_iso_timestamp(value, default_tz=timezone.utc)
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is timezone.utc:
+        return parsed
     return parsed.astimezone(timezone.utc)
 
 
@@ -201,20 +214,21 @@ def interprocess_file_lock(target: str | Path, timeout: float = 5.0):
             handle.close()
 
 
-def atomic_write_text(path: str | Path, content: str, *, encoding: str = "utf-8") -> Path:
-    """Atomically write text using a locked staging temp file and bounded Windows replace retries."""
+def _atomic_write_raw(path: str | Path, write_fn) -> Path:
+    """Atomically write via a PID/TID-scoped staging temp file and bounded Windows replace retries."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock = _path_lock(target)
     with lock:
+        pid_tid = f"{os.getpid()}.{threading.get_ident()}"
         temp_path = (
-            target.with_suffix(f"{target.suffix}.tmp")
+            target.with_suffix(f"{target.suffix}.{pid_tid}.tmp")
             if target.suffix
-            else target.with_name(f"{target.name}.tmp")
+            else target.with_name(f"{target.name}.{pid_tid}.tmp")
         )
         write_ok = False
         try:
-            temp_path.write_text(content, encoding=encoding)
+            write_fn(temp_path)
             write_ok = True
             for attempt in range(6):
                 try:
@@ -231,3 +245,13 @@ def atomic_write_text(path: str | Path, content: str, *, encoding: str = "utf-8"
                 except OSError:
                     pass
     return target
+
+
+def atomic_write_text(path: str | Path, content: str, *, encoding: str = "utf-8") -> Path:
+    """Atomically write text using a locked staging temp file and bounded Windows replace retries."""
+    return _atomic_write_raw(path, lambda tmp: tmp.write_text(content, encoding=encoding))
+
+
+def atomic_write_bytes(path: str | Path, content: bytes) -> Path:
+    """Atomically write raw bytes using a locked staging temp file and bounded Windows replace retries."""
+    return _atomic_write_raw(path, lambda tmp: tmp.write_bytes(content))

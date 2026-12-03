@@ -7,12 +7,14 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import threading
 from typing import Any
 
 
-from .evidence_filters import parse_iso_timestamp
+from .evidence_filters import atomic_write_text, parse_iso_timestamp, path_lock
 from .limits import (
     MAX_EDGES,
     MAX_FINGERPRINT,
@@ -186,9 +188,16 @@ class DerivedContext:
         if payload.get("project_id") != project_id:
             raise DerivedContextError("derived context project mismatch")
         resolved_root = Path(project_root).expanduser().resolve() if project_root is not None else None
+        resolved_dir_cache: dict[str, Path] = {}
         validated_refs: set[str] = set()
         source_ref = _bounded_text(payload.get("source_ref"), "source_ref", MAX_SOURCE_REF)
-        _validate_project_ref(source_ref, "source_ref", project_root, _resolved_root=resolved_root)
+        _validate_project_ref(
+            source_ref,
+            "source_ref",
+            project_root,
+            _resolved_root=resolved_root,
+            _resolved_dir_cache=resolved_dir_cache,
+        )
         validated_refs.add(source_ref)
         fingerprint = _bounded_text(payload.get("source_fingerprint"), "source_fingerprint", MAX_FINGERPRINT)
         observed_at = _timestamp(payload.get("observed_at"))
@@ -213,7 +222,13 @@ class DerivedContext:
             label = _bounded_text(raw.get("label"), "node label", MAX_LABEL)
             node_source = _bounded_text(raw.get("source_ref"), "node source_ref", MAX_SOURCE_REF)
             if node_source not in validated_refs:
-                _validate_project_ref(node_source, "node source_ref", project_root, _resolved_root=resolved_root)
+                _validate_project_ref(
+                    node_source,
+                    "node source_ref",
+                    project_root,
+                    _resolved_root=resolved_root,
+                    _resolved_dir_cache=resolved_dir_cache,
+                )
                 validated_refs.add(node_source)
             summary = raw.get("summary")
             if summary is not None:
@@ -243,11 +258,14 @@ class DerivedContext:
 
     @classmethod
     def load(cls, path: str | Path, *, project_id: str, project_root: str | Path | None = None) -> "DerivedContext":
+        resolved_file = Path(path)
         try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            payload = json.loads(resolved_file.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise DerivedContextError("derived context file could not be read") from exc
-        return cls.from_dict(payload, project_id=project_id, project_root=project_root)
+        instance = cls.from_dict(payload, project_id=project_id, project_root=project_root)
+        object.__setattr__(instance, "_source_cache_dir", resolved_file.parent)
+        return instance
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -282,11 +300,34 @@ class DerivedContext:
                     cached = _DIR_CURRENT_CACHE.get(cache_key)
                     if cached is not None and cached[0] == sig:
                         return cached[1]
+                cache_dir = getattr(self, "_source_cache_dir", None)
+                disk_cache_path = (Path(cache_dir) / _SOURCE_FRESHNESS_CACHE_FILENAME) if cache_dir else None
+                if disk_cache_path is not None:
+                    disk_hit = _load_disk_source_freshness(
+                        disk_cache_path,
+                        project_path=str(base),
+                        source_fingerprint=self.source_fingerprint,
+                        sig=sig,
+                    )
+                    if disk_hit is not None:
+                        with _DIR_CURRENT_LOCK:
+                            if len(_DIR_CURRENT_CACHE) >= 16:
+                                _DIR_CURRENT_CACHE.pop(next(iter(_DIR_CURRENT_CACHE)))
+                            _DIR_CURRENT_CACHE[cache_key] = (sig, disk_hit)
+                        return disk_hit
                 result = fingerprint_source(base) == self.source_fingerprint
                 with _DIR_CURRENT_LOCK:
                     if len(_DIR_CURRENT_CACHE) >= 16:
                         _DIR_CURRENT_CACHE.pop(next(iter(_DIR_CURRENT_CACHE)))
                     _DIR_CURRENT_CACHE[cache_key] = (sig, result)
+                if disk_cache_path is not None:
+                    _save_disk_source_freshness(
+                        disk_cache_path,
+                        project_path=str(base),
+                        source_fingerprint=self.source_fingerprint,
+                        sig=sig,
+                        result=result,
+                    )
                 return result
             return fingerprint_file(target) == self.source_fingerprint
         except (OSError, ValueError):
@@ -644,6 +685,76 @@ def _bounded_text(value: Any, field: str, limit: int) -> str:
 
 _DIR_CURRENT_LOCK = threading.Lock()
 _DIR_CURRENT_CACHE: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], bool]] = {}
+_SOURCE_FRESHNESS_CACHE_FILENAME = "source-freshness-cache.json"
+
+
+def _load_disk_source_freshness(
+    cache_path: Path,
+    *,
+    project_path: str,
+    source_fingerprint: str,
+    sig: tuple[tuple[str, int, int], ...],
+) -> bool | None:
+    try:
+        if not cache_path.is_file():
+            return None
+        with path_lock(cache_path):
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        if raw.get("project_path") != project_path or raw.get("source_fingerprint") != source_fingerprint:
+            return None
+        raw_sig = raw.get("sig")
+        if not isinstance(raw_sig, list) or len(raw_sig) != len(sig):
+            return None
+        parsed_sig = tuple(
+            (str(entry[0]), int(entry[1]), int(entry[2]))
+            for entry in raw_sig
+            if isinstance(entry, list) and len(entry) == 3
+        )
+        if parsed_sig != sig:
+            return None
+        result = raw.get("result")
+        return bool(result) if isinstance(result, bool) else None
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _save_disk_source_freshness(
+    cache_path: Path,
+    *,
+    project_path: str,
+    source_fingerprint: str,
+    sig: tuple[tuple[str, int, int], ...],
+    result: bool,
+) -> None:
+    try:
+        payload = {
+            "project_path": project_path,
+            "source_fingerprint": source_fingerprint,
+            "sig": [[rel, size, mtime] for rel, size, mtime in sig],
+            "result": bool(result),
+        }
+        atomic_write_text(cache_path, json.dumps(payload, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction) and isjunction(path):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag:
+        try:
+            return bool(getattr(os.lstat(path), "st_file_attributes", 0) & reparse_flag)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+    return False
 
 
 def _validate_project_ref(
@@ -652,12 +763,28 @@ def _validate_project_ref(
     project_root: str | Path | None,
     *,
     _resolved_root: Path | None = None,
+    _resolved_dir_cache: dict[str, Path] | None = None,
 ) -> None:
     if project_root is None and _resolved_root is None:
         return
     if Path(value).is_absolute() or value.startswith(("/", "\\")) or (len(value) >= 2 and value[1] == ":"):
         raise DerivedContextError(f"derived context {field} leaves the project root")
     root = _resolved_root if _resolved_root is not None else Path(project_root).expanduser().resolve()
+    norm = value.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if _resolved_dir_cache is not None and ".." not in parts:
+        dir_key = "/".join(parts[:-1]) if len(parts) > 1 else ""
+        resolved_dir = _resolved_dir_cache.get(dir_key)
+        if resolved_dir is None:
+            resolved_dir = (root / dir_key).resolve() if dir_key else root
+            try:
+                resolved_dir.relative_to(root)
+            except ValueError as exc:
+                raise DerivedContextError(f"derived context {field} leaves the project root") from exc
+            _resolved_dir_cache[dir_key] = resolved_dir
+        raw_candidate = root.joinpath(*parts) if parts else root
+        if not _is_reparse_point(raw_candidate):
+            return
     candidate = (root / value).resolve()
     try:
         candidate.relative_to(root)

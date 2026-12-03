@@ -6,7 +6,7 @@ async function run(mode){
  const elements=new Map();function element(id){if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',value:'',hidden:true,classList:{toggle(){},add(){},remove(){}},addEventListener(){},setAttribute(){},append(){},prepend(){}});return elements.get(id);}
  const timers=new Map(),delays=[],calls=[];let next=0;
  const context=vm.createContext({console,AbortController,setInterval(){},
-  setTimeout(fn,ms){const id=++next;timers.set(id,{fn,ms});if(ms<8000){delays.push(ms);queueMicrotask(()=>{if(timers.delete(id))fn();});}return id;},clearTimeout(id){timers.delete(id);},
+  setTimeout(fn,ms){const id=++next;timers.set(id,{fn,ms});if(ms<20000){delays.push(ms);queueMicrotask(()=>{if(timers.delete(id))fn();});}return id;},clearTimeout(id){timers.delete(id);},
   document:{hidden:false,getElementById:element,querySelectorAll:()=>[],createElement:()=>element('created')},
   fetch:async(path,options)=>{
    calls.push({path,method:options?.method||'GET'});const attempt=calls.length;
@@ -25,7 +25,7 @@ async function run(mode){
   }});
  vm.runInContext(source,context);await flush();
  if(['timeout','bodytimeout'].includes(mode))for(let i=0;i<3;i++){
-  const timer=[...timers.entries()].find(([,t])=>t.ms===8000);
+  const timer=[...timers.entries()].find(([,t])=>t.ms===20000);
   assert.ok(timer,'No bounded timeout for pending initial read');timers.delete(timer[0]);timer[1].fn();await flush();
  }
  const recovered=mode==='recover'||mode==='body';

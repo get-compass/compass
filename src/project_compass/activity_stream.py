@@ -264,10 +264,13 @@ def build_session_activity_stream(
     if not events:
         return []
 
+    max_rows = max(1, int(limit))
     filtered: list[EvidenceEvent] = [
         ev for ev in events
         if is_public_raw_event(ev) and ev.kind not in DOCUMENT_RECORD_KINDS
     ]
+    if not filtered:
+        return []
 
     # Track user quick notes / MCP recorded notes so companion fact_proposal events don't duplicate stream rows.
     noted_source_ids: set[str] = {
@@ -279,75 +282,119 @@ def build_session_activity_stream(
     }
 
     by_id = {ev.id: ev for ev in filtered}
-    consumed_ids: set[str] = set()
-    normalized_items: list[dict[str, Any]] = []
+    ts_keys = {ev.id: _timestamp_key(ev) for ev in filtered}
+    ordered_desc = sorted(filtered, key=lambda ev: ts_keys[ev.id], reverse=True)
 
-    for ev in sorted(filtered, key=_timestamp_key):
-        if ev.id in consumed_ids:
-            continue
+    # Reverse pairing map lets a tail window pull in older paired partners without misattributing order.
+    reverse_paired: dict[str, list[str]] = {}
+    for ev in filtered:
         meta = ev.metadata if isinstance(ev.metadata, dict) else {}
-        if ev.kind == "fact_proposal":
-            facts_meta = meta.get("facts") if isinstance(meta.get("facts"), list) else []
-            src_ids = {str(item.get("source_id") or "") for item in facts_meta if isinstance(item, dict)}
-            if src_ids and src_ids <= noted_source_ids:
-                consumed_ids.add(ev.id)
+        pid = meta.get("paired_evidence_id")
+        if isinstance(pid, str) and pid and pid in by_id:
+            reverse_paired.setdefault(pid, []).append(ev.id)
+
+    def _run_window(window_events: list[EvidenceEvent]) -> list[dict[str, Any]]:
+        consumed_ids: set[str] = set()
+        normalized_items: list[dict[str, Any]] = []
+        for ev in sorted(window_events, key=lambda item: ts_keys[item.id]):
+            if ev.id in consumed_ids:
                 continue
+            meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+            if ev.kind == "fact_proposal":
+                facts_meta = meta.get("facts") if isinstance(meta.get("facts"), list) else []
+                src_ids = {str(item.get("source_id") or "") for item in facts_meta if isinstance(item, dict)}
+                if src_ids and src_ids <= noted_source_ids:
+                    consumed_ids.add(ev.id)
+                    continue
 
-        paired_id = meta.get("paired_evidence_id")
-        paired = by_id.get(str(paired_id)) if isinstance(paired_id, str) and paired_id else None
-        evidence_ids = [ev.id]
-        if paired is not None and paired.id != ev.id:
-            consumed_ids.add(paired.id)
-            evidence_ids.append(paired.id)
-        consumed_ids.add(ev.id)
+            paired_id = meta.get("paired_evidence_id")
+            paired = by_id.get(str(paired_id)) if isinstance(paired_id, str) and paired_id else None
+            evidence_ids = [ev.id]
+            if paired is not None and paired.id != ev.id:
+                consumed_ids.add(paired.id)
+                evidence_ids.append(paired.id)
+            consumed_ids.add(ev.id)
 
-        owner = resolve_member_id(ev, session_members=session_members, route_documents=True)
-        action_kind, action_label, exit_code, summary = _classify_event(ev, paired)
-        observed_source = paired if (ev.kind == "tool_call" and paired is not None and _timestamp_key(paired) >= _timestamp_key(ev)) else ev
+            owner = resolve_member_id(ev, session_members=session_members, route_documents=True)
+            action_kind, action_label, exit_code, summary = _classify_event(ev, paired)
+            observed_source = paired if (ev.kind == "tool_call" and paired is not None and ts_keys[paired.id] >= ts_keys[ev.id]) else ev
 
-        normalized_items.append({
-            "id": ev.id,
-            "member_id": owner,
-            "action_kind": action_kind,
-            "action_label": action_label,
-            "summary": summary or ev.id,
-            "observed_at": observed_source.observed_at.isoformat(),
-            "exit_code": exit_code,
-            "evidence_ids": evidence_ids,
-            "primary_evidence_id": ev.id,
-            "collapsed_count": 1,
-            "source_ref": str(meta.get("source_ref") or ""),
-            "_sort_ts": _timestamp_key(observed_source),
-        })
+            normalized_items.append({
+                "id": ev.id,
+                "member_id": owner,
+                "action_kind": action_kind,
+                "action_label": action_label,
+                "summary": summary or ev.id,
+                "observed_at": observed_source.observed_at.isoformat(),
+                "exit_code": exit_code,
+                "evidence_ids": evidence_ids,
+                "primary_evidence_id": ev.id,
+                "collapsed_count": 1,
+                "source_ref": str(meta.get("source_ref") or ""),
+                "_sort_ts": ts_keys[observed_source.id],
+            })
 
-    # Reverse chronological order (newest first), collapsing adjacent healthy exploration/tool steps.
-    newest_first = sorted(normalized_items, key=lambda row: row["_sort_ts"], reverse=True)
+        # Reverse chronological order (newest first), collapsing adjacent healthy exploration/tool steps.
+        newest_first = sorted(normalized_items, key=lambda row: row["_sort_ts"], reverse=True)
+        collapsed: list[dict[str, Any]] = []
+        for item in newest_first:
+            prev = collapsed[-1] if collapsed else None
+            is_collapsible_kind = item["action_kind"] in {"explore", "tool"}
+            prev_collapsible_kind = prev is not None and prev["action_kind"] in {"explore", "tool"}
+            can_collapse = (
+                prev is not None
+                and is_collapsible_kind
+                and prev_collapsible_kind
+                and item["member_id"] == prev["member_id"]
+                and item["exit_code"] in (None, 0)
+                and prev["exit_code"] in (None, 0)
+            )
+            if can_collapse:
+                prev["collapsed_count"] += 1
+                prev["action_kind"] = "explore"
+                prev["action_label"] = _ACTION_LABELS["explore"]
+                prev["summary"] = f"连续探索代码与上下文（共 {prev['collapsed_count']} 步）"
+                for eid in item["evidence_ids"]:
+                    if eid not in prev["evidence_ids"] and len(prev["evidence_ids"]) < 6:
+                        prev["evidence_ids"].append(eid)
+                continue
+            collapsed.append(item)
+        return collapsed
+
+    window_size = min(len(ordered_desc), max(max_rows * 16, 400))
     collapsed: list[dict[str, Any]] = []
-    for item in newest_first:
-        prev = collapsed[-1] if collapsed else None
-        is_collapsible_kind = item["action_kind"] in {"explore", "tool"}
-        prev_collapsible_kind = prev is not None and prev["action_kind"] in {"explore", "tool"}
-        can_collapse = (
-            prev is not None
-            and is_collapsible_kind
-            and prev_collapsible_kind
-            and item["member_id"] == prev["member_id"]
-            and item["exit_code"] in (None, 0)
-            and prev["exit_code"] in (None, 0)
-        )
-        if can_collapse:
-            prev["collapsed_count"] += 1
-            prev["action_kind"] = "explore"
-            prev["action_label"] = _ACTION_LABELS["explore"]
-            prev["summary"] = f"连续探索代码与上下文（共 {prev['collapsed_count']} 步）"
-            for eid in item["evidence_ids"]:
-                if eid not in prev["evidence_ids"] and len(prev["evidence_ids"]) < 6:
-                    prev["evidence_ids"].append(eid)
-            continue
-        collapsed.append(item)
+    while True:
+        if window_size >= len(ordered_desc):
+            collapsed = _run_window(ordered_desc)
+            break
+        seed = ordered_desc[:window_size]
+        cutoff_ts = min(ts_keys[ev.id] for ev in seed)
+        window_ids = {ev.id for ev in seed}
+        extras: list[EvidenceEvent] = []
+        queue = list(seed)
+        while queue:
+            ev = queue.pop()
+            meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+            pid = meta.get("paired_evidence_id")
+            if isinstance(pid, str) and pid in by_id and pid not in window_ids:
+                window_ids.add(pid)
+                partner = by_id[pid]
+                extras.append(partner)
+                queue.append(partner)
+            for rev_id in reverse_paired.get(ev.id, ()):
+                if rev_id not in window_ids:
+                    window_ids.add(rev_id)
+                    partner = by_id[rev_id]
+                    extras.append(partner)
+                    queue.append(partner)
+        collapsed = _run_window([*seed, *extras])
+        in_window_rows = sum(1 for row in collapsed if row["_sort_ts"] >= cutoff_ts)
+        if in_window_rows >= max_rows + 1:
+            break
+        window_size = min(len(ordered_desc), window_size * 4)
 
     result: list[dict[str, Any]] = []
-    for row in collapsed[: max(1, int(limit))]:
+    for row in collapsed[:max_rows]:
         row.pop("_sort_ts", None)
         result.append(row)
     return result

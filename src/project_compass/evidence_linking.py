@@ -149,6 +149,10 @@ def _classification(event: EvidenceEvent) -> str:
 
 
 def _preview(content: str, limit: int = 240) -> str:
+    if len(content) > limit * 4:
+        compact = " ".join(content[: limit * 4].split())
+        if len(compact) > limit:
+            return compact[: limit - 1] + "…"
     compact = " ".join(content.split())
     return compact if len(compact) <= limit else compact[: limit - 1] + "…"
 
@@ -185,7 +189,12 @@ def _explicit_ids(event: EvidenceEvent) -> set[str]:
     return values
 
 
-def _eligible_pairs(events: list[EvidenceEvent], facts: list[CandidateFact]) -> list[tuple[CandidateFact, EvidenceEvent]]:
+def _eligible_pairs(
+    events: list[EvidenceEvent],
+    facts: list[CandidateFact],
+    *,
+    folded_by_ev: dict[int, str] | None = None,
+) -> list[tuple[CandidateFact, EvidenceEvent]]:
     from bisect import bisect_right
     from collections import defaultdict
 
@@ -195,13 +204,16 @@ def _eligible_pairs(events: list[EvidenceEvent], facts: list[CandidateFact]) -> 
     events_by_id: dict[str, EvidenceEvent] = {}
     indices_by_id: dict[str, list[int]] = defaultdict(list)
     explicit_by_fact: dict[str, list[int]] = defaultdict(list)
-    contents: list[str] = []
+    b_contents: list[bytes] = []
     for idx, event in enumerate(events):
         events_by_id[event.id] = event
         indices_by_id[event.id].append(idx)
         for fid in _explicit_ids(event):
             explicit_by_fact[fid].append(idx)
-        contents.append(event.content.casefold())
+        folded = event.content.casefold()
+        if folded_by_ev is not None:
+            folded_by_ev[id(event)] = folded
+        b_contents.append(folded.encode("utf-8"))
 
     sessions = [
         fact.session_id
@@ -219,12 +231,12 @@ def _eligible_pairs(events: list[EvidenceEvent], facts: list[CandidateFact]) -> 
 
     # Per-read preparation preserves input order and duplicate entries. No state
     # survives this call, so changed source text/metadata cannot reuse old matches.
-    sep = "\0"
-    joined_corpus = sep.join(contents)
+    sep = b"\x00"
+    joined_corpus = sep.join(b_contents)
     end_offsets: list[int] = []
     cursor = 0
-    for content in contents:
-        cursor += len(content)
+    for b_content in b_contents:
+        cursor += len(b_content)
         end_offsets.append(cursor)
         cursor += 1
     needle_cache: dict[str, tuple[int, ...]] = {}
@@ -235,16 +247,18 @@ def _eligible_pairs(events: list[EvidenceEvent], facts: list[CandidateFact]) -> 
             return cached
         if not needle:
             matched: tuple[int, ...] = ()
-        elif sep in needle:
-            matched = tuple(idx for idx, content in enumerate(contents) if needle in content)
         else:
-            hits: list[int] = []
-            pos = joined_corpus.find(needle)
-            while pos != -1:
-                ev_idx = bisect_right(end_offsets, pos)
-                hits.append(ev_idx)
-                pos = joined_corpus.find(needle, end_offsets[ev_idx] + 1)
-            matched = tuple(hits)
+            b_needle = needle.encode("utf-8")
+            if sep in b_needle:
+                matched = tuple(idx for idx, b_content in enumerate(b_contents) if b_needle in b_content)
+            else:
+                hits: list[int] = []
+                pos = joined_corpus.find(b_needle)
+                while pos != -1:
+                    ev_idx = bisect_right(end_offsets, pos)
+                    hits.append(ev_idx)
+                    pos = joined_corpus.find(b_needle, end_offsets[ev_idx] + 1)
+                matched = tuple(hits)
         needle_cache[needle] = matched
         return matched
 
@@ -280,7 +294,7 @@ def build_evidence_index(
     explicit_by_ev: dict[int, set[str]] = {}
     folded_by_ev: dict[int, str] = {}
     folded_by_fact: dict[int, str] = {}
-    for fact, event in _eligible_pairs(events, facts):
+    for fact, event in _eligible_pairs(events, facts, folded_by_ev=folded_by_ev):
         ev_key = id(event)
         ev_explicit = explicit_by_ev.get(ev_key)
         if ev_explicit is None:
@@ -331,7 +345,7 @@ def build_evidence_index(
             observed_at=event.observed_at,
             source_ref=event.metadata.get("source_ref"),
             content_preview=_preview((command.get('command_preview', '') + '\n' + event.content) if event.kind == 'command_execution' else event.content),
-            candidate_fact_ids=tuple(sorted(set(candidate_links.get(event.id, [])))),
+            candidate_fact_ids=tuple(sorted(set(links))) if (links := candidate_links.get(event.id)) else (),
             confirmed_fact_ids=(),
             classification=_classification(event),
             **command,

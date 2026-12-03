@@ -65,7 +65,11 @@ class ProjectWorkspace:
         # Acquire registry_path before state_path everywhere to keep multi-lock ordering acyclic.
         with interprocess_file_lock(self.registry_path), interprocess_file_lock(self.state_path):
             previous = self._read_state() if self.exists() else None
-            merged = EvidenceStore(self.load() if previous is not None else [])
+            merged = EvidenceStore(
+                [EvidenceEvent.from_dict(value) for value in previous["events"]]
+                if previous is not None
+                else []
+            )
             known = {event.id: event for event in merged.list()}
             current_files = {}
             for event in merged.list():

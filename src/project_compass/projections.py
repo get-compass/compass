@@ -6,7 +6,7 @@ import sys
 
 from .evidence_filters import is_public_raw_event, resolve_member_id
 from .fact_engine import derive_facts
-from .models import EvidenceEvent
+from .models import CandidateFact, EvidenceEvent
 from .source_currentness import source_states
 from .directions import direction_projection, direction_suggestion
 
@@ -187,8 +187,15 @@ def _speculative_validate_conflict(subject_key: str, subject_facts: list[dict], 
     }
 
 
-def build_views(events: list[EvidenceEvent], accepted_fact_ids=(), *, session_members=None, fact_reviews=()) -> dict:
-    facts = derive_facts(events)
+def build_views(
+    events: list[EvidenceEvent],
+    accepted_fact_ids=(),
+    *,
+    session_members=None,
+    fact_reviews=(),
+    facts: list[CandidateFact] | None = None,
+) -> dict:
+    facts = derive_facts(events) if facts is None else list(facts)
     sources = {event.id: event for event in events}
 
     def source_context(fact):

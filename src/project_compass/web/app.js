@@ -418,7 +418,7 @@ async function apiFetch(url, options = {}) {
   if (typeof fetch !== "function") throw new Error("fetch unavailable");
   const { timeoutMs = 12000, rawResponse = false, parseErrorBody = true, background = false, ...fetchOptions } = options;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const timer = controller ? setTimeout(() => controller.abort(new Error("请求超时")), timeoutMs) : null;
   try {
     const sidecarToken = getSidecarToken();
     let mergedHeaders = fetchOptions.headers;
@@ -477,7 +477,7 @@ async function apiFetch(url, options = {}) {
 }
 
 async function readInitialState(projectId = null) {
-  const payload = await apiFetch(projectId ? `/api/state?project_id=${encodeURIComponent(projectId)}` : "/api/state", { timeoutMs: 8000, parseErrorBody: false });
+  const payload = await apiFetch(projectId ? `/api/state?project_id=${encodeURIComponent(projectId)}` : "/api/state", { timeoutMs: 20000, parseErrorBody: false });
   const validView = (view) => view && typeof view === "object" && Array.isArray(view.facts) && Array.isArray(view.evidence_ids);
   if (!payload || !Number.isInteger(payload.project?.evidence_count) || payload.project.evidence_count < 0 ||
       !Number.isInteger(payload.project?.fact_count) || payload.project.fact_count < 0 ||
@@ -1478,6 +1478,15 @@ function getCurrentEvidenceList() {
   return state.lens === "team" ? catalog : catalog.filter((item) => sourceIds.has(item.id));
 }
 
+function formatSpineCountText(visibleCount, loadedCount, query) {
+  const catalogTotal = Number(state.data?.evidence_catalog_total || state.data?.project?.evidence_count || loadedCount);
+  if (state.data?.evidence_catalog_trimmed && catalogTotal > loadedCount) {
+    const shown = query ? visibleCount : loadedCount;
+    return `${shown}/${catalogTotal}（共 ${catalogTotal} 条）`;
+  }
+  return query ? `${visibleCount}/${loadedCount}` : loadedCount;
+}
+
 function renderEvidenceSpine() {
   const spineEl = document.getElementById("evidence-spine");
   if (!spineEl || !state.data) return;
@@ -1485,18 +1494,22 @@ function renderEvidenceSpine() {
   const query = state.evidenceQuery.trim().toLowerCase();
   const visibleEvidence = query ? evidence.filter((item) => `${item.id} ${item.content_preview} ${item.search_excerpt || ""} ${item.command_preview || ""} ${item.source_ref || ""} ${item.author || ""}`.toLowerCase().includes(query)) : evidence;
   const spineCountEl = document.getElementById("spine-count");
-  if (spineCountEl) spineCountEl.textContent = query ? `${visibleEvidence.length}/${evidence.length}` : evidence.length;
+  if (spineCountEl) spineCountEl.textContent = formatSpineCountText(visibleEvidence.length, evidence.length, query);
   const filterEl = document.getElementById("evidence-filter");
   if (filterEl && filterEl.value !== state.evidenceQuery) filterEl.value = state.evidenceQuery;
   const evidencePageSize = 50;
   const renderedEvidence = visibleEvidence.slice(0, evidencePageSize);
   const hiddenEvidenceCount = visibleEvidence.length - renderedEvidence.length;
-  const evidenceLimitNote = hiddenEvidenceCount > 0
-    ? `<p class="empty">当前显示 ${renderedEvidence.length} 条，另有 ${hiddenEvidenceCount} 条可继续缩小筛选；完整原文可从过程层来源打开。</p>`
+  const catalogTotal = Number(state.data?.evidence_catalog_total || state.data?.project?.evidence_count || evidence.length);
+  const trimmedNote = state.data?.evidence_catalog_trimmed && catalogTotal > (state.data.evidence || []).length
+    ? `当前仅展示近期与已引用窗口 ${evidence.length}/${catalogTotal} 条（共 ${catalogTotal} 条）；更早工具日志可通过右侧调查或条目来源打开。`
+    : "";
+  const evidenceLimitNote = hiddenEvidenceCount > 0 || trimmedNote
+    ? `<p class="empty">${hiddenEvidenceCount > 0 ? `当前显示 ${renderedEvidence.length} 条，另有 ${hiddenEvidenceCount} 条可继续缩小筛选；完整原文可从过程层来源打开。` : ""}${hiddenEvidenceCount > 0 && trimmedNote ? " " : ""}${trimmedNote}</p>`
     : "";
   spineEl.innerHTML = renderedEvidence.length
     ? renderedEvidence.map(evidenceCard).join("") + evidenceLimitNote
-    : `<p class="empty">没有匹配的原始记录。</p>`;
+    : `<p class="empty">没有匹配的原始记录。${trimmedNote ? " " + trimmedNote : ""}</p>`;
   wireEvidenceTargets(spineEl);
 }
 
@@ -1638,7 +1651,7 @@ function render() {
   const filterByChapter = (items) => chapterFactSet ? items.filter((item) => chapterFactSet.has(item.id || item.fact_id)) : items;
   document.getElementById("facts-kicker").textContent = state.lens === "team" ? "已确认事项" : state.member === "project-documents" ? "项目材料提取" : "待确认与近期记录";
   document.getElementById("facts-count").textContent = facts.length;
-  document.getElementById("spine-count").textContent = query ? `${visibleEvidence.length}/${evidence.length}` : evidence.length;
+  document.getElementById("spine-count").textContent = formatSpineCountText(visibleEvidence.length, evidence.length, query);
   document.getElementById("metrics").innerHTML = [
     metric(facts.length, state.lens === "team" ? "已确认记录" : state.member === "project-documents" ? "材料记录" : (isSolo ? "个人记录" : "个人待确认")),
     metric(tasks, "待办事项"),
@@ -3990,5 +4003,11 @@ loadState()
   })
   .catch((error) => {
     const conn = document.getElementById("connection-label");
-    if (conn) conn.textContent = `状态暂不可用：${error.message}`;
+    if (conn) {
+      const rawMsg = String(error?.message || error || "");
+      const friendlyMsg = (error?.name === "AbortError" || /aborted/i.test(rawMsg))
+        ? "本地服务加载超时，请点击刷新重试"
+        : rawMsg;
+      conn.textContent = `状态暂不可用：${friendlyMsg}`;
+    }
   });

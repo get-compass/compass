@@ -14,6 +14,7 @@ from .decision_graph import (
 from .evidence_filters import (
     SENSITIVE,
     as_utc_timestamp,
+    has_sensitive_text,
     is_platform_control,
     is_public_raw_event,
     parse_iso_timestamp,
@@ -32,6 +33,13 @@ from .text_summary import (
     select_next_consensus,
     select_primary_goal,
     summarize_node_title,
+)
+
+
+_PY_FILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.py\b")
+_BACKTICK_SYMBOL_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*)`")
+_MODULE_TOKEN_RE = re.compile(
+    r"\b([a-z][a-z0-9_]{2,}_(?:provider|memory|server|relevance|intake|index|export|watcher|store|workspace))\b"
 )
 
 
@@ -596,7 +604,13 @@ def build_dashboard_state(
         if item.get("action") == "accept_fact" and fid and str(fid) not in rejected_fact_ids:
             accepted_by_subject[str(item.get("subject_key", fid))] = str(fid)
     accepted_fact_ids = list(accepted_by_subject.values())
-    views = build_views(events, accepted_fact_ids=accepted_fact_ids, session_members=session_members, fact_reviews=fact_reviews)
+    views = build_views(
+        events,
+        accepted_fact_ids=accepted_fact_ids,
+        session_members=session_members,
+        fact_reviews=fact_reviews,
+        facts=facts,
+    )
     events_by_id = {ev.id: ev for ev in events}
     _enrich_fact_titles(views["team"].get("facts") or [], events_by_id)
     for member_view in (views.get("personal") or {}).values():
@@ -682,13 +696,17 @@ def build_dashboard_state(
     ]
     review_queue.sort(key=lambda item: (0 if item["status"] == "conflicted" else 1, item["kind"], item["fact_id"]))
     activity = {}
+    latest_dt_by_owner = {}
     for event in events:
         if not is_public_raw_event(event):
             continue
         owner = resolve_member_id(event, session_members=session_members, route_documents=True)
         item = activity.setdefault(owner, {"member_id": owner, "event_count": 0, "last_event_at": None, "last_event_kind": None, "last_event_preview": "", "last_event_id": None})
         item["event_count"] += 1
-        if item["last_event_at"] is None or as_utc_timestamp(event.observed_at) >= as_utc_timestamp(item["last_event_at"]):
+        ev_dt = as_utc_timestamp(event.observed_at)
+        prev_dt = latest_dt_by_owner.get(owner)
+        if prev_dt is None or ev_dt >= prev_dt:
+            latest_dt_by_owner[owner] = ev_dt
             item.update(last_event_at=event.observed_at.isoformat(), last_event_kind=event.kind, last_event_preview=event.content[:160], last_event_id=event.id)
     structure = {"enabled": False}
     if derived_context is not None:
@@ -698,26 +716,29 @@ def build_dashboard_state(
         evidence_refs: set[str] = set()
         py_tokens: set[str] = set()
         symbol_tokens: set[str] = set()
+
+        def _extract_ref_tokens(text: str) -> None:
+            if ".py" in text:
+                for py_hit in _PY_FILE_TOKEN_RE.findall(text):
+                    py_tokens.add(py_hit.replace("\\", "/").lstrip("./"))
+            if "`" in text:
+                for sym_hit in _BACKTICK_SYMBOL_RE.findall(text):
+                    symbol_tokens.add(sym_hit.rsplit(".", 1)[-1])
+
         for event in events:
             raw_ref = event.metadata.get("source_ref") if isinstance(event.metadata, dict) else None
             if isinstance(raw_ref, str) and raw_ref.strip():
                 evidence_refs.add(raw_ref.strip().replace("\\", "/"))
             if is_public_raw_event(event) and event.kind != "file_snapshot" and isinstance(event.content, str):
-                for py_hit in re.findall(r"[A-Za-z0-9_./\\-]+\.py\b", event.content):
-                    py_tokens.add(py_hit.replace("\\", "/").lstrip("./"))
-                for sym_hit in re.findall(r"`([A-Za-z_][A-Za-z0-9_.]*)`", event.content):
-                    symbol_tokens.add(sym_hit.rsplit(".", 1)[-1])
+                _extract_ref_tokens(event.content)
         for fact in facts:
             if isinstance(fact.source_ref, str) and fact.source_ref.strip():
                 evidence_refs.add(fact.source_ref.strip().replace("\\", "/"))
             for text in (fact.value, fact.quote, fact.subject_key):
                 if not isinstance(text, str) or not text:
                     continue
-                for py_hit in re.findall(r"[A-Za-z0-9_./\\-]+\.py\b", text):
-                    py_tokens.add(py_hit.replace("\\", "/").lstrip("./"))
-                for sym_hit in re.findall(r"`([A-Za-z_][A-Za-z0-9_.]*)`", text):
-                    symbol_tokens.add(sym_hit.rsplit(".", 1)[-1])
-                for mod_hit in re.findall(r"\b([a-z][a-z0-9_]{2,}_(?:provider|memory|server|relevance|intake|index|export|watcher|store|workspace))\b", text):
+                _extract_ref_tokens(text)
+                for mod_hit in _MODULE_TOKEN_RE.findall(text):
                     symbol_tokens.add(mod_hit)
         py_basenames = {tok.rsplit("/", 1)[-1] for tok in py_tokens}
         direct_symbol_ids: set[str] = set()
@@ -814,7 +835,7 @@ def build_dashboard_state(
             continue
         if dense_catalog and src_ev.kind in tool_kinds and idx < recent_tool_cutoff:
             continue
-        if not is_platform_control(src_ev.content, kind=src_ev.kind) and SENSITIVE.search(src_ev.content) is None:
+        if not is_platform_control(src_ev.content, kind=src_ev.kind) and not has_sensitive_text(src_ev.content):
             catalog_item["search_excerpt"] = src_ev.content[:excerpt_limit]
     state = {
         "project": {

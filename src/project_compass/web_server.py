@@ -8,26 +8,24 @@ import time
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 from collections.abc import Callable
 import inspect
 from datetime import datetime, timezone
-from threading import RLock, Thread, Timer
+from threading import Event, RLock, Thread, Timer
 import webbrowser
 
-from .agent_hints import AsyncHintCache, synthesize_investigation_summary
-from .dashboard import build_dashboard_state
-from .host_adapter import parse_workspace_uri
-from .investigator import investigate
-from .llm_connector import public_llm_status, set_active_llm_profile
-from .models import EvidenceEvent, EvidenceRelation
 from .agent_http import OwnerBrowserAccess, RequestTooLarge, route_agent_request
-from .derived_context import DerivedContext
-from .team_templates import (
-    extract_priority_dispatches,
-    list_team_templates,
-    record_priority_dispatch,
-)
+from .evidence_filters import atomic_write_bytes, is_public_raw_event, path_lock, resolve_member_id
+from .host_adapter import parse_workspace_uri
+from .models import EvidenceEvent, EvidenceRelation
+from .project_workspace import ProjectWorkspace
+from .team_templates import extract_priority_dispatches, list_team_templates, record_priority_dispatch
+
+if TYPE_CHECKING:
+    from .agent_hints import AsyncHintCache
+    from .derived_context import DerivedContext
 
 
 STATIC_ROOT = Path(__file__).parent / "web"
@@ -55,6 +53,256 @@ class InvestigationStateChanged(RuntimeError):
     pass
 
 
+DASHBOARD_CACHE_VERSION = 2
+_DASHBOARD_CACHE_FILENAME = "dashboard-state-cache.json"
+_MAX_UNREFERENCED_NON_TOOL_CATALOG = 400
+_MAX_UNREFERENCED_TOOL_CATALOG = 150
+_WIRE_EVIDENCE_COMPACT_THRESHOLD = 600
+
+
+def _collect_fact_evidence_ids(facts: list[dict], sink: set[str]) -> None:
+    for fact in facts or ():
+        if not isinstance(fact, dict):
+            continue
+        for eid in fact.get("evidence_ids") or ():
+            if eid:
+                sink.add(str(eid))
+        source_state = fact.get("source_state")
+        if isinstance(source_state, dict):
+            for key in ("replacement_ids", "observation_ids"):
+                for eid in source_state.get(key) or ():
+                    if eid:
+                        sink.add(str(eid))
+
+
+def _compact_http_dashboard_state(payload: dict) -> dict:
+    """Trim unlinked historical tool noise on the HTTP wire while keeping counts and citations intact."""
+    evidence = payload.get("evidence")
+    if not isinstance(evidence, list) or len(evidence) <= _WIRE_EVIDENCE_COMPACT_THRESHOLD:
+        return payload
+
+    referenced_ids: set[str] = set()
+    team = payload.get("team")
+    if isinstance(team, dict):
+        _collect_fact_evidence_ids(team.get("facts") or [], referenced_ids)
+    personal = payload.get("personal")
+    if isinstance(personal, dict):
+        for view in personal.values():
+            if isinstance(view, dict):
+                _collect_fact_evidence_ids(view.get("facts") or [], referenced_ids)
+    for rel_key in ("candidate_relations", "confirmed_relations"):
+        for rel in payload.get(rel_key) or ():
+            if isinstance(rel, dict) and rel.get("evidence_id"):
+                referenced_ids.add(str(rel["evidence_id"]))
+    for req in payload.get("evidence_requests") or ():
+        if not isinstance(req, dict):
+            continue
+        for key in ("requested_evidence_ids", "new_evidence_ids"):
+            for eid in req.get(key) or ():
+                if eid:
+                    referenced_ids.add(str(eid))
+    for item in payload.get("activity_stream") or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("primary_evidence_id"):
+            referenced_ids.add(str(item["primary_evidence_id"]))
+        for eid in item.get("evidence_ids") or ():
+            if eid:
+                referenced_ids.add(str(eid))
+    for item in payload.get("personal_activity") or ():
+        if isinstance(item, dict) and item.get("last_event_id"):
+            referenced_ids.add(str(item["last_event_id"]))
+
+    kept_indices: set[int] = set()
+    unlinked_non_tool: list[int] = []
+    unlinked_tools: list[int] = []
+    tool_kinds = {"tool_call", "tool_result"}
+    for idx, entry in enumerate(evidence):
+        if not isinstance(entry, dict):
+            continue
+        eid = str(entry.get("id") or "")
+        if eid and eid in referenced_ids:
+            kept_indices.add(idx)
+        elif entry.get("kind") in tool_kinds:
+            unlinked_tools.append(idx)
+        else:
+            unlinked_non_tool.append(idx)
+
+    if unlinked_non_tool:
+        kept_indices.update(unlinked_non_tool[-_MAX_UNREFERENCED_NON_TOOL_CATALOG:])
+    if unlinked_tools:
+        kept_indices.update(unlinked_tools[-_MAX_UNREFERENCED_TOOL_CATALOG:])
+
+    kept_evidence = [evidence[idx] for idx in sorted(kept_indices)]
+    kept_ids = {str(entry.get("id") or "") for entry in kept_evidence if isinstance(entry, dict) and entry.get("id")}
+
+    compact = dict(payload)
+    if isinstance(team, dict):
+        team_copy = dict(team)
+        if isinstance(team_copy.get("evidence_ids"), list):
+            team_copy["evidence_ids"] = [eid for eid in team_copy["evidence_ids"] if eid in kept_ids]
+        compact["team"] = team_copy
+    if isinstance(personal, dict):
+        personal_copy = dict(personal)
+        for member_key, view in personal.items():
+            if isinstance(view, dict) and isinstance(view.get("evidence_ids"), list):
+                view_copy = dict(view)
+                view_copy["evidence_ids"] = [eid for eid in view_copy["evidence_ids"] if eid in kept_ids]
+                personal_copy[member_key] = view_copy
+        compact["personal"] = personal_copy
+    compact["evidence"] = kept_evidence
+    compact["evidence_catalog_trimmed"] = True
+    compact["evidence_catalog_total"] = len(evidence)
+    return compact
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _code_index_stat_signature(ws) -> tuple[int, int] | None:
+    if ws is None:
+        return None
+    return _stat_sig(ws.state_path.parent / "code-index.json")
+
+
+def _normalize_dashboard_cache_payload(payload: dict) -> dict:
+    normalized = dict(payload)
+    normalized["intake"] = {
+        "enabled": True,
+        "channel": "antigravity",
+        "syncing": True,
+        "updated": False,
+        "refreshable": False,
+    }
+    normalized["state_version"] = 0
+    normalized["sample_mode"] = False
+    return normalized
+
+
+def _encode_dashboard_cache_payload_bytes(payload: dict) -> bytes:
+    normalized = _normalize_dashboard_cache_payload(payload)
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def load_dashboard_state_cache_from_paths(ws_root: Path, project_path: Path) -> bytes | None:
+    """Fast stdlib-only 2-line NDJSON cache check; parses only line 1 header and returns raw payload bytes."""
+    try:
+        resolved_project = Path(project_path).expanduser().resolve()
+        project_id = hashlib.sha1(str(resolved_project).encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+        project_dir = Path(ws_root).expanduser().resolve() / "projects" / project_id
+        state_sig = _stat_sig(project_dir / "state.json")
+        if state_sig is None:
+            return None
+        cache_path = project_dir / _DASHBOARD_CACHE_FILENAME
+        if not cache_path.is_file():
+            return None
+        code_sig = _stat_sig(project_dir / "code-index.json")
+        with path_lock(cache_path):
+            raw_bytes = cache_path.read_bytes()
+        header_bytes, sep, payload_bytes = raw_bytes.partition(b"\n")
+        if not sep or not payload_bytes:
+            return None
+        header = json.loads(header_bytes.decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        if header.get("cache_version") != DASHBOARD_CACHE_VERSION or header.get("project_id") != project_id:
+            return None
+        if header.get("state_sig") != list(state_sig):
+            return None
+        expected_code_sig = list(code_sig) if code_sig is not None else None
+        if header.get("code_index_sig") != expected_code_sig:
+            return None
+        payload_bytes = payload_bytes.rstrip(b"\r\n")
+        if not (payload_bytes.startswith(b"{") and payload_bytes.endswith(b"}")):
+            return None
+        return payload_bytes
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def load_dashboard_state_cache(ws) -> dict | None:
+    """Return persisted compact dashboard snapshot dict when state.json and code-index.json stats match."""
+    if ws is None:
+        return None
+    raw_bytes = load_dashboard_state_cache_from_paths(ws.workspace_root, ws.project_path)
+    if raw_bytes is None:
+        return None
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("evidence"), list):
+        return None
+    return payload
+
+
+def _write_dashboard_state_cache(
+    cache_path: Path,
+    project_id: str,
+    state_sig: tuple[int, int],
+    code_sig: tuple[int, int] | None,
+    wire_bytes: bytes,
+    *,
+    seq: int | None = None,
+    seq_getter: Callable[[], int] | None = None,
+    on_written: Callable[[], None] | None = None,
+) -> bool:
+    try:
+        header_bytes = json.dumps(
+            {
+                "cache_version": DASHBOARD_CACHE_VERSION,
+                "project_id": project_id,
+                "state_sig": list(state_sig),
+                "code_index_sig": list(code_sig) if code_sig is not None else None,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        ndjson_bytes = header_bytes + b"\n" + wire_bytes
+        with path_lock(cache_path):
+            if seq is not None and seq_getter is not None and seq != seq_getter():
+                return False
+            atomic_write_bytes(cache_path, ndjson_bytes)
+        if on_written is not None:
+            on_written()
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def save_dashboard_state_cache_async(
+    ws,
+    state_sig: tuple[int, int],
+    code_sig: tuple[int, int] | None,
+    payload: dict | None = None,
+    *,
+    wire_bytes: bytes | None = None,
+    seq: int | None = None,
+    seq_getter: Callable[[], int] | None = None,
+    on_written: Callable[[], None] | None = None,
+) -> Thread | None:
+    if ws is None or state_sig is None:
+        return None
+    if wire_bytes is None:
+        if payload is None:
+            return None
+        wire_bytes = _encode_dashboard_cache_payload_bytes(_compact_http_dashboard_state(payload))
+    cache_path = ws.state_path.parent / _DASHBOARD_CACHE_FILENAME
+    thread = Thread(
+        target=_write_dashboard_state_cache,
+        args=(cache_path, ws.project_id, state_sig, code_sig, wire_bytes),
+        kwargs={"seq": seq, "seq_getter": seq_getter, "on_written": on_written},
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def _parse_since_version(query_str: str) -> int | None:
     raw = parse_qs(query_str).get("since_version", [""])[0].strip()
     if not raw:
@@ -73,8 +321,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:
         return
 
-    def _send(self, status: int, body: str, content_type: str, headers=None) -> None:
-        raw = body.encode("utf-8")
+    def _send(self, status: int, body: str | bytes, content_type: str, headers=None) -> None:
+        raw = bytes(body) if isinstance(body, (bytes, bytearray)) else body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
@@ -117,6 +365,18 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if not isinstance(value, dict):
             raise ValueError("request body must be an object")
         return value
+
+    def _read_json_or_reject(self, *, optional: bool = False) -> dict | None:
+        try:
+            if optional and not int(self.headers.get("Content-Length", "0")) and not self.headers.get("Transfer-Encoding"):
+                return {}
+            return self._request_json()
+        except RequestTooLarge:
+            self._reject(413, {"error": "request exceeds bound"})
+            return None
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            self._json(400, {"error": str(exc)})
+            return None
 
     def _require_local_post_guard(
         self,
@@ -182,6 +442,17 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if callable(sync):
             sync(force_derived=force_derived)
 
+    def _ensure_server_hydrated(self) -> None:
+        ensure = getattr(self.server, "ensure_hydrated", None)
+        if callable(ensure):
+            ensure()
+
+    def _wire_state(self, payload: dict, *, persist_cache: bool = False) -> dict:
+        wire_fn = getattr(self.server, "_wire_dashboard_state", None)
+        if callable(wire_fn):
+            return wire_fn(payload, persist_cache=persist_cache)
+        return payload if payload.get("unchanged") else _compact_http_dashboard_state(payload)
+
     def _handle_quick_note(self) -> None:
         ok, err = self._require_local_json_post()
         if not ok:
@@ -195,13 +466,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if workspace is None:
             self._reject(409, {"error": "quick note requires a persisted project workspace"})
             return
-        try:
-            payload = self._request_json()
-        except RequestTooLarge:
-            self._reject(413, {"error": "request exceeds bound"})
-            return
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            self._json(400, {"error": str(exc)})
+        payload = self._read_json_or_reject()
+        if payload is None:
             return
 
         req_project_id = payload.get("project_id")
@@ -234,9 +500,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "reviewer is required when auto_accept is enabled"})
                 return
 
-        from .evidence_filters import is_public_raw_event, resolve_member_id
         from .quick_notes import append_quick_note
 
+        self._ensure_server_hydrated()
         with self.server.state_lock:
             self._sync_server_workspace()
             existing_members = [
@@ -292,13 +558,15 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     warning = str(exc)
 
             self.server.record_workspace_signature()
-            response_state = self.server.dashboard_state()
-            response_state["quick_note"] = {
-                **note_meta,
-                "accepted": accepted,
-                **({"warning": warning} if warning else {}),
-            }
-            self._json(200, response_state)
+            wire_state = self._wire_state(self.server.dashboard_state(), persist_cache=True)
+            self._json(200, {
+                **wire_state,
+                "quick_note": {
+                    **note_meta,
+                    "accepted": accepted,
+                    **({"warning": warning} if warning else {}),
+                },
+            })
 
     def _handle_dispatch(self) -> None:
         ok, err = self._require_local_json_post()
@@ -306,13 +574,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             status_code, err_payload = err
             self._reject(status_code, err_payload)
             return
-        try:
-            payload = self._request_json()
-        except RequestTooLarge:
-            self._reject(413, {"error": "request exceeds bound"})
-            return
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            self._json(400, {"error": str(exc)})
+        payload = self._read_json_or_reject()
+        if payload is None:
             return
 
         req_project_id = payload.get("project_id")
@@ -343,20 +606,23 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if self.server.sample_mode:
-            response_state = self.server.dashboard_state()
-            response_state["dispatch"] = {
-                "id": "sample-dispatch",
-                "fact_id": fact_id,
-                "title": title or value[:28],
-                "value": value,
-                "evidence_ids": [str(eid) for eid in evidence_ids if str(eid).strip()],
-                "actor": actor or "sample-owner",
-                "mode": mode,
-                "sample_mode": True,
-            }
-            self._json(200, response_state)
+            wire_state = self._wire_state(self.server.dashboard_state(), persist_cache=False)
+            self._json(200, {
+                **wire_state,
+                "dispatch": {
+                    "id": "sample-dispatch",
+                    "fact_id": fact_id,
+                    "title": title or value[:28],
+                    "value": value,
+                    "evidence_ids": [str(eid) for eid in evidence_ids if str(eid).strip()],
+                    "actor": actor or "sample-owner",
+                    "mode": mode,
+                    "sample_mode": True,
+                },
+            })
             return
 
+        self._ensure_server_hydrated()
         workspace = self.server.active_workspace()
         if workspace is None:
             self._reject(409, {"error": "priority dispatch requires a persisted project workspace"})
@@ -383,9 +649,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 return
             self.server.dashboard_events[:] = workspace.load()
             self.server.record_workspace_signature()
-            response_state = self.server.dashboard_state()
-            response_state["dispatch"] = dispatch_meta
-            self._json(200, response_state)
+            wire_state = self._wire_state(self.server.dashboard_state(), persist_cache=True)
+            self._json(200, {**wire_state, "dispatch": dispatch_meta})
 
     def _touch_activity(self) -> None:
         cb = getattr(self.server, "activity_callback", None)
@@ -394,6 +659,18 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 cb()
             except Exception:
                 pass
+
+    def _handle_scan_status(self) -> None:
+        scan_job = None if self.server.sample_mode else self.server.project_scan_job
+        status = scan_job.status() if scan_job else {"state": "unavailable"}
+        if (
+            self.server._hydration_ready.is_set()
+            and status.get("state") == "complete"
+            and status.get("project_id") == self.server.active_project_id()
+        ):
+            with self.server.state_lock:
+                self._sync_server_workspace(force_derived=True)
+        self._json(200, status)
 
     def do_GET(self) -> None:
         self._touch_activity()
@@ -407,8 +684,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 "sample_mode": self.server.sample_mode,
             })
             return
-        if route_agent_request(self, parsed.path, 'GET'):
-            return
+        if self.server.agent_inbox is not None or parsed.path.startswith('/api/agent'):
+            if route_agent_request(self, parsed.path, 'GET'):
+                return
         if parsed.path in STATIC_ASSETS:
             headers = {}
             if parsed.path == '/' and self.server.agent_inbox:
@@ -424,37 +702,75 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             project_id = query_map.get("project_id", [""])[0]
             if project_id and project_id != self.server.active_project_id():
                 try:
-                    self._json(200, self.server.dashboard_state_for(project_id))
+                    self._json(200, self._wire_state(self.server.dashboard_state_for(project_id), persist_cache=False))
                 except ValueError:
                     self._json(404, {"error": "project not found"})
-            else:
-                since_version = _parse_since_version(parsed.query)
-                if not getattr(self.server, "sample_mode", False):
-                    pre_sync = getattr(self.server, "pre_sync_discovery", None)
-                    if callable(pre_sync):
-                        pre_sync()
-                def _fetch_state():
-                    return (
-                        self.server.dashboard_state()
-                        if since_version is None
-                        else self.server.dashboard_state(since_version=since_version)
-                    )
-                lock = getattr(self.server, "state_lock", None)
-                snap = getattr(self.server, "_latest_state_snapshot", None)
-                if lock is not None:
-                    acquired = lock.acquire(timeout=0.35)
-                    if acquired:
-                        try:
-                            payload = _fetch_state()
-                        finally:
-                            lock.release()
-                        self._json(200, payload)
-                    elif snap is not None:
-                        self._json(200, snap)
+                return
+            since_version = _parse_since_version(parsed.query)
+            if (
+                not self.server._hydration_ready.is_set()
+                and (
+                    self.server._initial_cached_state_bytes is not None
+                    or self.server._latest_state_snapshot_cache is not None
+                )
+            ):
+                if since_version is None:
+                    cached_bytes = self.server._initial_cached_state_bytes
+                    if cached_bytes is not None:
+                        self.server._first_state_served.set()
+                        self._send(200, cached_bytes, "application/json; charset=utf-8")
+                        return
+                snap = self.server._latest_state_snapshot
+                if snap is not None:
+                    intake_payload = dict(self.server.intake_status)
+                    intake_payload['refreshable'] = self.server.refresh_callback is not None
+                    self.server._first_state_served.set()
+                    if since_version is not None and since_version == self.server.dashboard_version:
+                        cached_scan = snap.get('project_scan')
+                        self._json(200, {
+                            'unchanged': True,
+                            'state_version': self.server.dashboard_version,
+                            'intake': intake_payload,
+                            'project_scan': dict(cached_scan) if isinstance(cached_scan, dict) else dict(self.server.project_scan_status),
+                            'extraction': self.server.extraction_jobs.status() if self.server.extraction_jobs else {'enabled': False},
+                            'agent_hints': snap.get('agent_hints') or {},
+                            'hint_generation': {'enabled': False},
+                        })
                     else:
-                        self._json(200, _fetch_state())
+                        snap_copy = dict(snap)
+                        snap_copy['intake'] = intake_payload
+                        snap_copy['state_version'] = self.server.dashboard_version
+                        self._json(200, snap_copy)
+                    return
+            if not getattr(self.server, "sample_mode", False):
+                pre_sync = getattr(self.server, "pre_sync_discovery", None)
+                if callable(pre_sync):
+                    pre_sync()
+
+            def _fetch_wire() -> dict:
+                payload = (
+                    self.server.dashboard_state()
+                    if since_version is None
+                    else self.server.dashboard_state(since_version=since_version)
+                )
+                return self._wire_state(payload, persist_cache=True)
+
+            lock = getattr(self.server, "state_lock", None)
+            snap = getattr(self.server, "_latest_state_snapshot", None) if lock is not None else None
+            if lock is not None:
+                acquired = lock.acquire(timeout=0.35)
+                if acquired:
+                    try:
+                        wire_payload = _fetch_wire()
+                    finally:
+                        lock.release()
+                elif snap is not None:
+                    wire_payload = _compact_http_dashboard_state(snap)
                 else:
-                    self._json(200, _fetch_state())
+                    wire_payload = _fetch_wire()
+            else:
+                wire_payload = _fetch_wire()
+            self._json(200, wire_payload)
             return
         if parsed.path == "/api/export":
             if self.server.agent_inbox and not self.server.owner_access.authorized(self):
@@ -471,6 +787,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     self._json(404, {"error": "project not found"})
                     return
             else:
+                self._ensure_server_hydrated()
                 export_state = self.server.dashboard_state()
             body, content_type, filename = export_state_by_format(export_state, fmt)
             self._send(200, body, content_type, {'Content-Disposition': f'attachment; filename="{filename}"'})
@@ -479,16 +796,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             if self.server.sample_mode or not self.server.workspace_root:
                 self._json(200, [])
                 return
-            from .project_workspace import ProjectWorkspace
             self._json(200, ProjectWorkspace.list_registered(self.server.workspace_root))
             return
         if parsed.path == "/api/projects/scan-status":
-            scan_job = None if self.server.sample_mode else self.server.project_scan_job
-            status = scan_job.status() if scan_job else {"state": "unavailable"}
-            if status.get("state") == "complete" and status.get("project_id") == self.server.active_project_id():
-                with self.server.state_lock:
-                    self._sync_server_workspace(force_derived=True)
-            self._json(200, status)
+            self._handle_scan_status()
             return
         if parsed.path == "/api/evidence":
             query = parse_qs(parsed.query)
@@ -501,6 +812,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     self._json(404, {"error": "project not found"})
                     return
             else:
+                self._ensure_server_hydrated()
                 events = self.server.dashboard_events
             event = next((event for event in events if event.id == evidence_id), None)
             if event is None:
@@ -519,13 +831,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if self.server.sample_mode:
             self._reject(403, {"error": "sample mode cannot switch workspaces"})
             return
-        try:
-            payload = self._request_json()
-        except RequestTooLarge:
-            self._reject(413, {"error": "request exceeds bound"})
-            return
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            self._json(400, {"error": str(exc)})
+        payload = self._read_json_or_reject()
+        if payload is None:
             return
         raw_path = payload.get("project_path")
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -535,7 +842,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             target_root = parse_workspace_uri(raw_path)
             if not target_root.is_dir():
                 raise ValueError(f"project_path directory not found: {target_root}")
-            self._json(200, self.server.activate_project_workspace(target_root))
+            self._json(200, self._wire_state(self.server.activate_project_workspace(target_root), persist_cache=True))
         except PermissionError as exc:
             self._json(403, {"error": str(exc)})
         except (OSError, ValueError) as exc:
@@ -544,8 +851,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._touch_activity()
         parsed = urlparse(self.path)
-        if route_agent_request(self, parsed.path, 'POST'):
-            return
+        if self.server.agent_inbox is not None or parsed.path.startswith('/api/agent'):
+            if route_agent_request(self, parsed.path, 'POST'):
+                return
         ok, err = self._require_local_post_guard(
             require_json_content_type=parsed.path in {
                 '/api/notes',
@@ -572,32 +880,37 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             if self.server.sample_mode:
                 self._reject(409, {'error': 'sample mode uses fixed local retrieval'})
                 return
+            payload = self._read_json_or_reject()
+            if payload is None:
+                return
             try:
-                payload = self._request_json()
-                if not isinstance(payload, dict):
-                    raise ValueError('JSON object is required')
                 profile_id = str(payload.get('profile_id', '')).strip()
                 if not profile_id:
                     raise ValueError('profile_id is required')
+                from .llm_connector import set_active_llm_profile
+
                 set_active_llm_profile(profile_id)
+                self._ensure_server_hydrated()
                 with self.server.state_lock:
                     self.server.investigation_cache.clear()
                     self.server.hint_cache.clear()
-                    self._json(200, self.server.dashboard_state())
-            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                    self._json(200, self._wire_state(self.server.dashboard_state(), persist_cache=False))
+            except (ValueError, KeyError) as exc:
                 self._json(400, {'error': str(exc)})
             return
         if parsed.path == '/api/notes':
             self._handle_quick_note()
             return
         if parsed.path == '/api/extract':
+            self._ensure_server_hydrated()
             jobs = self.server.extraction_jobs
             if jobs is None:
                 self._reject(409, {'error': 'live extraction is not enabled for this dashboard'})
                 return
+            payload = self._read_json_or_reject(optional=True)
+            if payload is None:
+                return
             try:
-                length = int(self.headers.get('Content-Length', '0'))
-                payload = self._request_json() if length or self.headers.get('Transfer-Encoding') else {}
                 if set(payload) - {'member_id'} or ('member_id' in payload and (
                         not isinstance(payload['member_id'], str) or not payload['member_id'].strip()
                         or len(payload['member_id']) > 160)):
@@ -609,46 +922,44 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 self._json(400, {'error': type(exc).__name__ + ': extraction request or progress unavailable'})
             return
         if parsed.path == '/api/rescan':
+            self._ensure_server_hydrated()
             if self.server.rescan_callback is None:
                 self._reject(409, {'error': 'project rescan is not configured for this dashboard'})
                 return
+            if self._read_json_or_reject(optional=True) is None:
+                return
             try:
-                if int(self.headers.get('Content-Length','0')) or self.headers.get('Transfer-Encoding'):
-                    self._request_json()
                 with self.server.state_lock:
                     self.server.project_scan_status = self.server.rescan_callback()
-                    self._json(200, self.server.dashboard_state())
-            except RequestTooLarge:
-                self._reject(413, {'error':'request exceeds bound'})
+                    self._json(200, self._wire_state(self.server.dashboard_state(), persist_cache=True))
             except (OSError, ValueError) as exc:
                 self._json(400, {'error': str(exc)})
             return
         if parsed.path == '/api/projects/scan':
+            payload = self._read_json_or_reject()
+            if payload is None:
+                return
             try:
-                payload = self._request_json()
                 project_path = Path(str(payload.get('project_path', ''))).expanduser().resolve(strict=True)
                 if not project_path.is_dir() or self.server.project_scan_job is None:
                     raise ValueError('project scan is not configured')
                 extract_docs = bool(payload.get('extract_docs', True))
                 with_code_index = bool(payload.get('with_code_index', True))
                 self._json(202, self.server.project_scan_job.start(project_path, extract_docs=extract_docs, with_code_index=with_code_index))
-            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 self._json(400, {'error': str(exc)})
             return
         if parsed.path == '/api/projects/scan-status':
-            status = self.server.project_scan_job.status() if self.server.project_scan_job else {'state': 'unavailable'}
-            if status.get('state') == 'complete' and status.get('project_id') == self.server.active_project_id():
-                with self.server.state_lock:
-                    self._sync_server_workspace(force_derived=True)
-            self._json(200, status)
+            self._handle_scan_status()
             return
         if parsed.path == "/api/refresh":
+            self._ensure_server_hydrated()
             if self.server.refresh_callback is None:
                 self._reject(409, {"error": "native intake is not configured for this project"})
                 return
+            if self._read_json_or_reject(optional=True) is None:
+                return
             try:
-                if int(self.headers.get('Content-Length','0')) or self.headers.get('Transfer-Encoding'):
-                    self._request_json()
                 since_version = _parse_since_version(parsed.query)
                 if not getattr(self.server, "sample_mode", False):
                     pre_sync = getattr(self.server, "pre_sync_discovery", None)
@@ -662,21 +973,20 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                         if since_version is None
                         else self.server.dashboard_state(since_version=since_version)
                     )
-                    self._json(200, payload)
-            except RequestTooLarge:
-                self._reject(413, {'error':'request exceeds bound'})
+                    self._json(200, self._wire_state(payload, persist_cache=True))
             except (OSError, ValueError) as exc:
                 self._json(400, {"error": str(exc)})
             return
         if parsed.path == "/api/query-stats/clear":
+            self._ensure_server_hydrated()
             self.server.clear_query_statistics()
-            self._json(200, self.server.dashboard_state())
+            self._json(200, self._wire_state(self.server.dashboard_state(), persist_cache=False))
             return
         if parsed.path == "/api/investigate":
+            payload = self._read_json_or_reject()
+            if payload is None:
+                return
             try:
-                payload = self._request_json()
-                if not isinstance(payload, dict):
-                    raise ValueError("JSON object is required")
                 raw_question = payload.get("question", "")
                 if not isinstance(raw_question, str) or not raw_question.strip():
                     raise ValueError("question is required")
@@ -691,6 +1001,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 if project_id and project_id != self.server.active_project_id():
                     self._json(200, self.server.investigate_for(project_id, question))
                 else:
+                    self._ensure_server_hydrated()
                     with self.server.state_lock:
                         self._sync_server_workspace()
                     self._json(200, self.server.investigate(question, current_member=self.server.intake_status.get('member_id')))
@@ -698,17 +1009,20 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 self._json(409, {'error': str(exc)})
             except LookupError as exc:
                 self._json(404, {"error": str(exc)})
-            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            except (ValueError, KeyError) as exc:
                 self._json(400, {"error": str(exc)})
             return
         if parsed.path != "/api/review":
             self._reject(404, {"error": "not found"})
             return
+        self._ensure_server_hydrated()
         if self.server.review_callback is None:
             self._reject(409, {"error": "review is unavailable for this dashboard"})
             return
+        payload = self._read_json_or_reject()
+        if payload is None:
+            return
         try:
-            payload = self._request_json()
             action = str(payload.get("action", "confirm_relation"))
             target_id = str(payload.get("relation_id" if action == "confirm_relation" else "fact_id", ""))
             reviewer = str(payload.get("reviewer", ""))
@@ -729,9 +1043,59 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     self._json(503, {'error': 'Review could not be saved. Refresh the board before explicitly retrying.'})
                     return
                 self.server.sync_review_state(result)
-                self._json(200, self.server.dashboard_state())
-        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                self._json(200, self._wire_state(self.server.dashboard_state(), persist_cache=True))
+        except (ValueError, KeyError) as exc:
             self._json(400, {"error": str(exc)})
+
+
+def _load_workspace_bundle(
+    ws_root: Path,
+    resolved: Path,
+    *,
+    defer_initial_bind: bool = True,
+) -> dict:
+    from .cli import _review_callback
+    from .local_plugin import cold_start_bootstrap_workspace
+    from .onboarding import load_workspace_derived_context
+    from .project_refresh import ProjectRescan
+    from .transcript_watcher import AutoTranscriptIntake, infer_primary_human_member
+
+    ws = ProjectWorkspace(ws_root, resolved)
+    if ws.exists():
+        events, confirmed, history, fact_reviews = ws.load_full_state()
+    else:
+        events, _ = cold_start_bootstrap_workspace(ws)
+        confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
+    rescan_helper = ProjectRescan(ws, events, extract_docs=True)
+    human_member = infer_primary_human_member(events, history)
+    auto_intake = AutoTranscriptIntake(
+        resolved,
+        ws,
+        member_id=human_member,
+        initial_events=events,
+        include_tools=True,
+        defer_initial_bind=defer_initial_bind,
+    )
+    initial_intake_status = (
+        dict(auto_intake._last_status)
+        if defer_initial_bind
+        else auto_intake.initial_status(events)
+    )
+    derived_ctx = load_workspace_derived_context(ws)
+    return {
+        "ws_root": ws_root,
+        "resolved": resolved,
+        "ws": ws,
+        "events": events,
+        "confirmed": confirmed,
+        "history": history,
+        "fact_reviews": fact_reviews,
+        "rescan_helper": rescan_helper,
+        "auto_intake": auto_intake,
+        "initial_intake_status": initial_intake_status,
+        "derived_ctx": derived_ctx,
+        "_review_callback_fn": _review_callback,
+    }
 
 
 class DashboardHTTPServer(ThreadingHTTPServer):
@@ -763,6 +1127,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         pre_transcript_discover: Callable[[], None] | None = None,
         sidecar_internal_secret: str | None = None,
         activity_callback: Callable[[], None] | None = None,
+        initial_cached_snapshot: dict | bytes | None = None,
     ):
         if reason_preview and (sample_mode or not reason_preview.matches_project(project_path)):
             raise ValueError('reason preview requires its bound real project')
@@ -794,6 +1159,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self.agent_inbox = agent_inbox
         self.reason_preview = reason_preview
         self.workspace_root = Path(workspace_root).resolve() if workspace_root else None
+        if project_scan_job is None and self.workspace_root is not None and not sample_mode:
+            from .project_scan_job import ProjectScanJob
+
+            project_scan_job = ProjectScanJob(self.workspace_root)
         self.project_scan_job = project_scan_job
         self.derived_context = derived_context
         self.owner_access = OwnerBrowserAccess() if agent_inbox else None
@@ -802,7 +1171,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self.dashboard_version = 0
         self.last_dashboard_revision = None
         self._workspace_signature = None
-        if not self.sample_mode and self.workspace_root and self.dashboard_project_path:
+        self._workspace_epoch = 0
+        self._cache_write_seq = 0
+        if not self.sample_mode and self.workspace_root and self.dashboard_project_path and initial_cached_snapshot is None:
             ws = self.active_workspace()
             if ws is not None and ws.exists():
                 self._workspace_signature = ws.state_stat_signature()
@@ -810,17 +1181,282 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                     from .onboarding import load_workspace_derived_context
                     self.derived_context = load_workspace_derived_context(ws)
         self.investigation_cache = {}
-        self.hint_cache = AsyncHintCache(enable_llm=_async_llm_hints_enabled())
+        self._hint_cache = None
         self.query_stats = {'total': 0, 'cache_hits': 0, 'questions': {}, 'recent': []}
         self._cached_base_state_key = None
         self._cached_base_state = None
-        self._latest_state_snapshot = None
+        self._latest_state_snapshot_cache: dict | None = None
+        self._last_saved_cache_sigs = None
+        self._hydration_ready = Event()
+        self._first_state_served = Event()
+        self._initial_cached_state_bytes: bytes | None = None
+        if isinstance(initial_cached_snapshot, (bytes, bytearray)):
+            self._initial_cached_state_bytes = bytes(initial_cached_snapshot)
+        elif isinstance(initial_cached_snapshot, dict):
+            seeded = dict(initial_cached_snapshot)
+            seeded_intake = dict(self.intake_status)
+            seeded_intake['refreshable'] = self.refresh_callback is not None
+            seeded['intake'] = seeded_intake
+            seeded['sample_mode'] = self.sample_mode
+            seeded['state_version'] = self.dashboard_version
+            self._latest_state_snapshot_cache = seeded
+            self._initial_cached_state_bytes = json.dumps(seeded, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        else:
+            from .agent_hints import AsyncHintCache
+
+            self._hint_cache = AsyncHintCache(enable_llm=_async_llm_hints_enabled())
+            self._hydration_ready.set()
+            self._first_state_served.set()
         self._cached_revision_stamp = None
         self._cached_revision_hex = None
         self._event_dict_cache: dict[tuple[int, int, int], tuple[str, int, dict]] = {}
         self._cached_derived_current: bool | None = None
         self._last_derived_check_mono: float = 0.0
         super().__init__(server_address, _DashboardHandler)
+
+    @property
+    def _latest_state_snapshot(self) -> dict | None:
+        snap = self._latest_state_snapshot_cache
+        if snap is not None:
+            return snap
+        raw_bytes = self._initial_cached_state_bytes
+        if raw_bytes is None:
+            return None
+        try:
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        intake_payload = dict(self.intake_status)
+        intake_payload["refreshable"] = self.refresh_callback is not None
+        loaded["intake"] = intake_payload
+        loaded["sample_mode"] = self.sample_mode
+        loaded["state_version"] = self.dashboard_version
+        if not isinstance(loaded.get("project_scan"), dict):
+            loaded["project_scan"] = dict(self.project_scan_status)
+        if self._initial_cached_state_bytes is raw_bytes and not self._hydration_ready.is_set():
+            self._latest_state_snapshot_cache = loaded
+            return loaded
+        return self._latest_state_snapshot_cache
+
+    @_latest_state_snapshot.setter
+    def _latest_state_snapshot(self, value: dict | None) -> None:
+        self._latest_state_snapshot_cache = value
+
+    @property
+    def hint_cache(self):
+        if self._hint_cache is None:
+            from .agent_hints import AsyncHintCache
+
+            self._hint_cache = AsyncHintCache(enable_llm=_async_llm_hints_enabled())
+        return self._hint_cache
+
+    @hint_cache.setter
+    def hint_cache(self, value) -> None:
+        self._hint_cache = value
+
+    def ensure_hydrated(self, timeout: float = 20.0) -> None:
+        self._first_state_served.set()
+        if not self._hydration_ready.is_set():
+            self._hydration_ready.wait(timeout=timeout)
+
+    def _reset_state_caches(self, *, bump_version: bool = True, clear_event_dicts: bool = False) -> None:
+        self._initial_cached_state_bytes = None
+        self._cached_base_state_key = None
+        self._cached_base_state = None
+        self._latest_state_snapshot_cache = None
+        self.last_dashboard_revision = None
+        self._cached_revision_stamp = None
+        self._cached_revision_hex = None
+        self._last_saved_cache_sigs = None
+        self._cache_write_seq += 1
+        if clear_event_dicts:
+            self._event_dict_cache.clear()
+            self._cached_derived_current = None
+            self._last_derived_check_mono = 0.0
+        if bump_version:
+            self.dashboard_version += 1
+
+    def _wire_dashboard_state(self, payload: dict, *, persist_cache: bool = False) -> dict:
+        if payload.get("unchanged"):
+            return payload
+        wire_payload = _compact_http_dashboard_state(payload)
+        if persist_cache:
+            self._maybe_persist_dashboard_cache(wire_payload)
+        return wire_payload
+
+    def _maybe_persist_dashboard_cache(self, compact_payload: dict) -> None:
+        with self.state_lock:
+            if self.sample_mode or not self._hydration_ready.is_set() or not self.workspace_root or not self.dashboard_project_path:
+                return
+            ws = self.active_workspace()
+            if ws is None or not ws.exists():
+                return
+            state_sig = ws.state_stat_signature()
+            if state_sig is None:
+                return
+            code_sig = _code_index_stat_signature(ws)
+            combined = (state_sig, code_sig)
+            if combined == self._last_saved_cache_sigs and (ws.state_path.parent / _DASHBOARD_CACHE_FILENAME).is_file():
+                return
+            self._cache_write_seq += 1
+            seq = self._cache_write_seq
+            wire_bytes = _encode_dashboard_cache_payload_bytes(compact_payload)
+
+            def _on_written() -> None:
+                with self.state_lock:
+                    if seq == self._cache_write_seq:
+                        self._last_saved_cache_sigs = combined
+
+            save_dashboard_state_cache_async(
+                ws,
+                state_sig,
+                code_sig,
+                wire_bytes=wire_bytes,
+                seq=seq,
+                seq_getter=lambda: self._cache_write_seq,
+                on_written=_on_written,
+            )
+
+    def _apply_workspace_bundle(
+        self,
+        bundle: dict,
+        *,
+        update_intake_status: bool = True,
+        reset_caches: bool = True,
+        clear_event_dicts: bool = False,
+    ):
+        ws = bundle["ws"]
+        resolved = bundle["resolved"]
+        self.workspace_root = bundle["ws_root"]
+        self.dashboard_project_path = str(resolved)
+        self.dashboard_events[:] = bundle["events"]
+        review_cb, confirmed, history, fact_reviews = bundle["_review_callback_fn"](
+            self.dashboard_events,
+            ws,
+            str(resolved),
+            bundle["confirmed"],
+            bundle["history"],
+            bundle["fact_reviews"],
+        )
+        self.dashboard_confirmed_relations[:] = confirmed
+        self.dashboard_review_history[:] = history
+        self.dashboard_fact_reviews[:] = fact_reviews
+        self.review_callback = review_cb
+        auto_intake = bundle["auto_intake"]
+        rescan_helper = bundle["rescan_helper"]
+        rescan_helper.events = self.dashboard_events
+        self.refresh_callback = lambda: auto_intake.sync(self.dashboard_events, min_interval_sec=0.0)
+        if update_intake_status:
+            self.intake_status = dict(bundle["initial_intake_status"])
+        self.rescan_callback = rescan_helper.refresh
+        self.auto_doc_sync = rescan_helper.sync_if_docs_changed
+        self.auto_transcript_sync = lambda: auto_intake.sync(self.dashboard_events, min_interval_sec=1.5)
+        self.pre_transcript_discover = auto_intake.pre_discover
+        self.project_scan_status = {
+            "enabled": True,
+            "last_checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if self.project_scan_job is None or self.project_scan_job.workspace_root != self.workspace_root:
+            from .project_scan_job import ProjectScanJob
+
+            self.project_scan_job = ProjectScanJob(self.workspace_root)
+        self.derived_context = bundle["derived_ctx"]
+        self._workspace_signature = ws.state_stat_signature() if ws.exists() else None
+        if reset_caches:
+            self._reset_state_caches(bump_version=True, clear_event_dicts=clear_event_dicts)
+        return auto_intake
+
+    def start_deferred_hydration_and_intake(self, ws_root: Path, expected_project_path: str) -> None:
+        """Hydrate workspace state on a background thread after returning a cached snapshot for instant startup."""
+        if self.sample_mode or not expected_project_path:
+            self._hydration_ready.set()
+            return
+        with self.state_lock:
+            expected_epoch = self._workspace_epoch
+
+        def _worker() -> None:
+            auto_intake = None
+            try:
+                # Let the first /api/state response flush before importing heavy modules & grabbing GIL.
+                self._first_state_served.wait(timeout=0.8)
+                with self.state_lock:
+                    if self._workspace_epoch != expected_epoch or self.dashboard_project_path != expected_project_path:
+                        return
+                resolved = Path(expected_project_path).resolve()
+                bundle = _load_workspace_bundle(ws_root, resolved, defer_initial_bind=True)
+                with self.state_lock:
+                    if self._workspace_epoch != expected_epoch or self.dashboard_project_path != expected_project_path:
+                        return
+                    auto_intake = self._apply_workspace_bundle(bundle, update_intake_status=False, reset_caches=True)
+            except (OSError, ValueError) as exc:
+                with self.state_lock:
+                    if self._workspace_epoch == expected_epoch and self.dashboard_project_path == expected_project_path:
+                        self.intake_status = {
+                            **dict(self.intake_status),
+                            "enabled": False,
+                            "syncing": False,
+                            "updated": False,
+                            "refreshable": False,
+                            "error": f"工作区加载失败：{exc}",
+                        }
+                return
+            finally:
+                self._hydration_ready.set()
+
+            if auto_intake is not None:
+                self._run_deferred_intake_sync_inline(
+                    auto_intake,
+                    expected_project_path,
+                    expected_epoch=expected_epoch,
+                )
+
+        Thread(target=_worker, daemon=True).start()
+
+    def _run_deferred_intake_sync_inline(
+        self,
+        auto_intake,
+        expected_project_path: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> None:
+        if self.sample_mode or auto_intake is None or not expected_project_path:
+            return
+        try:
+            self.pre_sync_discovery()
+            if getattr(auto_intake, "_last_discover_mono", 0.0) == 0.0:
+                pre_discover_fn = getattr(auto_intake, "pre_discover", None)
+                if callable(pre_discover_fn):
+                    pre_discover_fn(force=True)
+        except (OSError, ValueError):
+            pass
+        with self.state_lock:
+            if (expected_epoch is not None and self._workspace_epoch != expected_epoch) or self.dashboard_project_path != expected_project_path:
+                return
+            try:
+                status = auto_intake.sync(self.dashboard_events, min_interval_sec=0.0)
+            except (OSError, ValueError):
+                status = {"enabled": False, "channel": "antigravity"}
+            if isinstance(status, dict):
+                self.intake_status = status
+                if status.get("updated"):
+                    ws = self.active_workspace()
+                    if ws is not None and ws.exists():
+                        try:
+                            fresh_events, confirmed, history, fact_reviews = ws.load_full_state()
+                        except (OSError, ValueError):
+                            fresh_events = None
+                        if fresh_events is not None:
+                            self.dashboard_events[:] = fresh_events
+                            self.dashboard_confirmed_relations[:] = confirmed
+                            self.dashboard_review_history[:] = history
+                            self.dashboard_fact_reviews[:] = fact_reviews
+                            sync_cb = getattr(self.review_callback, "sync_from_disk", None)
+                            if callable(sync_cb):
+                                sync_cb(confirmed, history, fact_reviews)
+                            self._workspace_signature = ws.state_stat_signature()
+            self._reset_state_caches(bump_version=True)
 
     def pre_sync_discovery(self) -> None:
         discover_fn = getattr(self, "pre_transcript_discover", None)
@@ -830,52 +1466,25 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             except (OSError, ValueError):
                 pass
 
-    def start_deferred_intake_sync(self, auto_intake, expected_project_path: str) -> None:
+    def start_deferred_intake_sync(
+        self,
+        auto_intake,
+        expected_project_path: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> None:
         """Run initial transcript discovery and sync off the startup/switch critical path."""
         if self.sample_mode or auto_intake is None or not expected_project_path:
             return
-
-        def _worker() -> None:
-            try:
-                self.pre_sync_discovery()
-                if getattr(auto_intake, "_last_discover_mono", 0.0) == 0.0:
-                    pre_discover_fn = getattr(auto_intake, "pre_discover", None)
-                    if callable(pre_discover_fn):
-                        pre_discover_fn(force=True)
-            except (OSError, ValueError):
-                pass
+        if expected_epoch is None:
             with self.state_lock:
-                if self.dashboard_project_path != expected_project_path:
-                    return
-                try:
-                    status = auto_intake.sync(self.dashboard_events, min_interval_sec=0.0)
-                except (OSError, ValueError):
-                    status = {"enabled": False, "channel": "antigravity"}
-                if isinstance(status, dict):
-                    self.intake_status = status
-                    if status.get("updated"):
-                        ws = self.active_workspace()
-                        if ws is not None and ws.exists():
-                            try:
-                                fresh_events, confirmed, history, fact_reviews = ws.load_full_state()
-                            except (OSError, ValueError):
-                                fresh_events = None
-                            if fresh_events is not None:
-                                self.dashboard_events[:] = fresh_events
-                                self.dashboard_confirmed_relations[:] = confirmed
-                                self.dashboard_review_history[:] = history
-                                self.dashboard_fact_reviews[:] = fact_reviews
-                                sync_cb = getattr(self.review_callback, "sync_from_disk", None)
-                                if callable(sync_cb):
-                                    sync_cb(confirmed, history, fact_reviews)
-                                self._workspace_signature = ws.state_stat_signature()
-                self.dashboard_version += 1
-                self._cached_base_state_key = None
-                self._cached_base_state = None
-                self._latest_state_snapshot = None
-                self.last_dashboard_revision = None
-
-        Thread(target=_worker, daemon=True).start()
+                expected_epoch = self._workspace_epoch
+        Thread(
+            target=self._run_deferred_intake_sync_inline,
+            args=(auto_intake, expected_project_path),
+            kwargs={"expected_epoch": expected_epoch},
+            daemon=True,
+        ).start()
 
     def _session_members(self) -> dict[str, str]:
         if self.intake_status.get('enabled') and self.intake_status.get('thread_id') and self.intake_status.get('member_id'):
@@ -885,7 +1494,6 @@ class DashboardHTTPServer(ThreadingHTTPServer):
     def active_workspace(self):
         if self.sample_mode or not self.workspace_root or not self.dashboard_project_path:
             return None
-        from .project_workspace import ProjectWorkspace
         try:
             return ProjectWorkspace(self.workspace_root, self.dashboard_project_path)
         except (OSError, ValueError):
@@ -893,14 +1501,21 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def activate_project_workspace(self, target_root: str | Path, *, workspace_root: str | Path | None = None) -> dict:
         """Dynamically switch this dashboard server to a new local project workspace."""
+        if self.sample_mode:
+            raise PermissionError("sample mode is read-only")
+        if self.agent_inbox:
+            raise PermissionError("cannot switch bound team agent server workspace")
+        resolved = parse_workspace_uri(target_root)
+        if not resolved.is_dir():
+            raise ValueError(f"project_path directory not found: {resolved}")
+        current_path = self.dashboard_project_path
+        if current_path and not self._hydration_ready.is_set():
+            try:
+                if Path(current_path).expanduser().resolve() == resolved:
+                    self.ensure_hydrated()
+            except OSError:
+                pass
         with self.state_lock:
-            if self.sample_mode:
-                raise PermissionError("sample mode is read-only")
-            if self.agent_inbox:
-                raise PermissionError("cannot switch bound team agent server workspace")
-            resolved = parse_workspace_uri(target_root)
-            if not resolved.is_dir():
-                raise ValueError(f"project_path directory not found: {resolved}")
             if self.dashboard_project_path:
                 try:
                     if Path(self.dashboard_project_path).expanduser().resolve() == resolved:
@@ -908,72 +1523,21 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                 except OSError:
                     pass
             ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else (resolved / ".project-memory")
-            from .cli import _review_callback
-            from .local_plugin import cold_start_bootstrap_workspace
-            from .onboarding import load_workspace_derived_context
-            from .project_refresh import ProjectRescan
-            from .project_scan_job import ProjectScanJob
-            from .project_workspace import ProjectWorkspace
-            from .transcript_watcher import AutoTranscriptIntake, infer_primary_human_member
+            bundle = _load_workspace_bundle(ws_root, resolved, defer_initial_bind=True)
+            self._workspace_epoch += 1
+            self._first_state_served.set()
+            self._hydration_ready.set()
+            auto_intake = self._apply_workspace_bundle(
+                bundle,
+                update_intake_status=True,
+                reset_caches=True,
+                clear_event_dicts=True,
+            )
+            from .agent_hints import AsyncHintCache
 
-            ws = ProjectWorkspace(ws_root, resolved)
-            if ws.exists():
-                fresh_events, confirmed, history, fact_reviews = ws.load_full_state()
-            else:
-                fresh_events, _ = cold_start_bootstrap_workspace(ws)
-                confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
-            self.dashboard_events[:] = fresh_events
-            review_cb, confirmed, history, fact_reviews = _review_callback(
-                self.dashboard_events,
-                ws,
-                str(resolved),
-                confirmed,
-                history,
-                fact_reviews,
-            )
-            rescan_helper = ProjectRescan(ws, self.dashboard_events, extract_docs=True)
-            human_member = infer_primary_human_member(self.dashboard_events, history)
-            auto_intake = AutoTranscriptIntake(
-                resolved,
-                ws,
-                member_id=human_member,
-                initial_events=self.dashboard_events,
-                include_tools=True,
-                defer_initial_bind=True,
-            )
-            tx_initial = dict(auto_intake._last_status)
-            self.workspace_root = ws_root
-            self.dashboard_project_path = str(resolved)
-            self.dashboard_confirmed_relations[:] = confirmed
-            self.dashboard_review_history[:] = history
-            self.dashboard_fact_reviews[:] = fact_reviews
-            self.review_callback = review_cb
-            self.refresh_callback = lambda: auto_intake.sync(self.dashboard_events, min_interval_sec=0.0)
-            self.intake_status = tx_initial
-            self.rescan_callback = rescan_helper.refresh
-            self.auto_doc_sync = rescan_helper.sync_if_docs_changed
-            self.auto_transcript_sync = lambda: auto_intake.sync(self.dashboard_events, min_interval_sec=1.5)
-            self.pre_transcript_discover = auto_intake.pre_discover
-            self.project_scan_status = {
-                "enabled": True,
-                "last_checked_at": datetime.now(timezone.utc).isoformat(),
-            }
-            self.project_scan_job = ProjectScanJob(ws_root)
-            self.derived_context = load_workspace_derived_context(ws)
-            self._workspace_signature = ws.state_stat_signature() if ws.exists() else None
             self.investigation_cache.clear()
             self.hint_cache = AsyncHintCache(enable_llm=_async_llm_hints_enabled())
-            self._cached_base_state_key = None
-            self._cached_base_state = None
-            self._latest_state_snapshot = None
-            self._cached_revision_stamp = None
-            self._cached_revision_hex = None
-            self._event_dict_cache.clear()
-            self._cached_derived_current = None
-            self._last_derived_check_mono = 0.0
-            self.dashboard_version += 1
-            self.last_dashboard_revision = None
-            self.start_deferred_intake_sync(auto_intake, str(resolved))
+            self.start_deferred_intake_sync(auto_intake, str(resolved), expected_epoch=self._workspace_epoch)
             return self.dashboard_state()
 
     def record_workspace_signature(self) -> None:
@@ -1070,6 +1634,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                     result['derived_context'] = dict(result['derived_context'])
                     result['derived_context']['current'] = self.derived_context.source_current(source_path)
             else:
+                from .dashboard import build_dashboard_state
+
                 result = build_dashboard_state(
                     self.dashboard_events,
                     self.dashboard_project_path,
@@ -1098,7 +1664,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
             result['state_version'] = self.dashboard_version
             result['extraction'] = self.extraction_jobs.status() if self.extraction_jobs else {'enabled': False}
             result['agent_api'] = self.agent_inbox.public_status() if self.agent_inbox else {'enabled': False}
-            from .project_workspace import ProjectWorkspace
+            from .llm_connector import public_llm_status
             result['projects'] = [] if self.sample_mode else (ProjectWorkspace.list_registered(self.workspace_root) if self.workspace_root else [])
             result['investigation_stats'] = self.query_statistics()
             result['llm_status'] = public_llm_status()
@@ -1122,7 +1688,6 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         if self.sample_mode:
             raise ValueError("sample mode does not expose saved projects")
         from .onboarding import load_workspace_derived_context
-        from .project_workspace import ProjectWorkspace
         projects = ProjectWorkspace.list_registered(self.workspace_root) if self.workspace_root else []
         entry = next((item for item in projects if item["project_id"] == project_id), None)
         if entry is None:
@@ -1134,6 +1699,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         return entry, projects, events, confirmed, history, reviews, derived_ctx
 
     def dashboard_state_for(self, project_id: str) -> dict:
+        from .dashboard import build_dashboard_state
+
         entry, projects, events, confirmed, history, reviews, derived_ctx = self._load_saved_project(project_id)
         payload = build_dashboard_state(
             events,
@@ -1148,6 +1715,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         return payload
 
     def investigate_for(self, project_id: str, question: str) -> dict:
+        from .agent_hints import synthesize_investigation_summary
+        from .investigator import investigate
+        from .llm_connector import public_llm_status
+
         try:
             _, _, events, confirmed, _, reviews, derived_ctx = self._load_saved_project(project_id)
         except ValueError as exc:
@@ -1235,6 +1806,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         return digest
 
     def investigate(self, question: str, current_member: str | None = None) -> dict:
+        from .agent_hints import synthesize_investigation_summary
+        from .investigator import investigate
+        from .llm_connector import public_llm_status
+
         with self.state_lock:
             revision = self.state_revision()
             self.query_stats['total'] += 1
@@ -1331,6 +1906,7 @@ def create_dashboard_server(
     pre_transcript_discover: Callable[[], None] | None = None,
     sidecar_internal_secret: str | None = None,
     activity_callback: Callable[[], None] | None = None,
+    initial_cached_snapshot: dict | bytes | None = None,
 ) -> DashboardHTTPServer:
     return DashboardHTTPServer(
         (host, port),
@@ -1355,6 +1931,7 @@ def create_dashboard_server(
         pre_transcript_discover=pre_transcript_discover,
         sidecar_internal_secret=sidecar_internal_secret,
         activity_callback=activity_callback,
+        initial_cached_snapshot=initial_cached_snapshot,
     )
 
 

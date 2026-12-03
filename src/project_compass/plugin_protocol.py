@@ -160,16 +160,19 @@ def build_compact_project_context(
     accepted = [fact for fact in team_facts if fact.get("status") == "accepted"][:5]
     accepted_subjects = {fact.get("subject_key") for fact in accepted if fact.get("subject_key")}
 
-    compact_accepted = [
-        {
+    compact_accepted = []
+    for fact in accepted:
+        entry = {
             "id": fact.get("id"),
             "kind": fact.get("kind"),
             "subject_key": fact.get("subject_key"),
             "short_title": fact.get("short_title") or summarize_node_title(fact.get("value") or fact.get("quote") or "", max_chars=22),
             "summary": str(fact.get("value") or fact.get("quote") or "")[:50],
         }
-        for fact in accepted
-    ]
+        source_state = fact.get("source_state")
+        if isinstance(source_state, dict) and source_state.get("status") in {"replaced", "superseded", "unavailable"}:
+            entry["source_stale"] = True
+        compact_accepted.append(entry)
 
     # 2b. Inline: Active Unconfirmed Proposals & Open Pitfalls (anti-drift guardrails)
     pending_proposals = []
@@ -263,9 +266,10 @@ def build_compact_project_context(
             meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
             exit_code = ev.get("exit_code") if "exit_code" in ev else meta.get("exit_code")
             upper_head = content_str[:300].upper()
+            upper_tail = content_str[-600:].upper() if len(content_str) > 300 else ""
             is_high_signal = (
                 (kind in {"test_result", "command_execution"} and exit_code not in (None, 0))
-                or any(marker in upper_head for marker in ("FAILED", "TRACEBACK", "ERROR:"))
+                or any(marker in upper_head or marker in upper_tail for marker in ("FAILED", "TRACEBACK", "ERROR:"))
             )
             spill_entry = {
                 "id": ev_id,
@@ -342,15 +346,15 @@ def build_compact_project_context(
         "member_id": context.member_id,
         "session_id": context.session_id,
         "agent": context.agent,
-        "inline": inline_data,
-        "spills": spills,
         "core_goal": core_goal,
         "core_goal_status": core_goal_status,
         "accepted_facts": compact_accepted,
-        "pending_proposals": pending_proposals,
-        "open_pitfalls": open_pitfalls,
         "conflicts": compact_conflicts,
         "entities": entities,
+        "open_pitfalls": open_pitfalls,
+        "pending_proposals": pending_proposals,
+        "spills": spills,
+        "inline": inline_data,
         "nudge_lines": nudge_lines,
     }
 
