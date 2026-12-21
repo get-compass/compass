@@ -11,7 +11,8 @@ import re
 from .candidate_extraction import validate_candidates
 from .completion_gate import evaluate_completion_gate
 from .evidence_filters import SENSITIVE, parse_iso_timestamp
-from .fact_engine import derive_facts
+from .evidence_store import EvidenceStore
+from .fact_engine import StreamingQuoteValidator, derive_facts
 from .models import EvidenceEvent
 from .native_tool_trace import PRIVATE_INPUT, PRIVATE_TEXT, has_sensitive_switch
 from .quick_notes import ALLOWED_NOTE_KINDS, append_quick_note
@@ -160,7 +161,7 @@ class AgentInbox:
         derive_facts([*saved, *added.values()])
         if added:
             self.workspace.save(list(added.values()))
-            self.events[:] = self.workspace.load()
+            self.events[:] = EvidenceStore([*saved, *added.values()]).list()
         return {'appended': len(added), 'ids': ids}
 
     def append_events(self, client, payload):
@@ -208,8 +209,19 @@ class AgentInbox:
 
     def propose(self, client, payload):
         incoming = []
+        sources_by_id = {ev.id: ev for ev in self.events}
         for item in self._batch(payload, 'proposals'):
             fields(item, ('id', 'source_id', 'kind', 'subject_key', 'quote'), ('task_state',))
+            source = sources_by_id.get(item.get('source_id'))
+            quote = item.get('quote')
+            if source is not None and isinstance(quote, str) and quote:
+                start = source.content.find(quote)
+                if start < 0:
+                    raise ValueError('Agent proposal quote failed exact contiguous span verification')
+                validator = StreamingQuoteValidator(source.content, start_offset=start)
+                validator.feed_chunk(quote)
+                if not validator.verify_exact_span(quote):
+                    raise ValueError('Agent proposal quote failed exact contiguous span verification')
             identity = self._identity(client, item['id'], 'agent-proposal-')
             try:
                 proposals = validate_candidates(self.events, {'candidates': [{k:v for k,v in item.items() if k != 'id'}]})

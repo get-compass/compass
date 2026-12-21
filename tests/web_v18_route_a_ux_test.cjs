@@ -231,6 +231,14 @@ async function main() {
   await vm.runInContext("flushDelayedReviews()", h.context);
   assert.equal(h.requests.filter((r) => r.url === "/api/review").length, 2, "flushDelayedReviews did not commit both stale items");
 
+  // 3. Trimmed evidence catalog surfaces shown/total count & note instead of silent truncation
+  await vm.runInContext(
+    `state.lens = "team"; state.data.evidence_catalog_trimmed = true; state.data.evidence_catalog_total = 850; render();`,
+    h.context,
+  );
+  assert.equal(h.el("spine-count").textContent, "1/850（共 850 条）");
+  assert.ok(h.el("evidence-spine").innerHTML.includes("当前仅展示近期与已引用窗口 1/850 条（共 850 条）"));
+
   console.log("WEB_V18_ROUTE_A_UX_PASS");
 }
 

@@ -1,6 +1,7 @@
 """Review failures must not become later, silently persisted owner decisions."""
 from pathlib import Path
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -74,7 +75,10 @@ class ReviewPersistenceFailureTests(unittest.TestCase):
                 callback('confirm_relation', self.relation.id, 'sample-owner')
         self.assertEqual(self.workspace.state_path.read_bytes(), saved)
         self.assertEqual((relations, history, reviews), previous)
-        self.assertTrue(self.workspace.state_path.with_suffix('.json.tmp').exists())
+        expected_tmp = self.workspace.state_path.with_name(
+            f"{self.workspace.state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        self.assertTrue(expected_tmp.exists())
         callback('confirm_relation', self.relation.id, 'sample-owner')
         self.assertEqual((len(relations), len(history), len(reviews)), (1, 2, 1))
         self.assertEqual(self.workspace.load_review_state()[2], previous[2])

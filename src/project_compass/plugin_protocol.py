@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import sha1
+from hashlib import sha1, sha256
+import json
 from pathlib import Path
 from typing import Any
 
@@ -110,10 +111,107 @@ def _format_size(byte_count: int) -> str:
     return f"{byte_count / 1024:.1f}KB"
 
 
+def _normalize_focus_files(focus_files: list[str] | tuple[str, ...] | None) -> list[str]:
+    if not isinstance(focus_files, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in focus_files[:8]:
+        if not isinstance(raw, str):
+            continue
+        norm = raw.strip().replace("\\", "/").lstrip("./")
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _build_surgical_focus_card(
+    focus_files: list[str],
+    state: dict[str, Any],
+    derived_context: Any = None,
+    *,
+    pending_proposals: list[dict[str, Any]] = (),
+    compact_conflicts: list[dict[str, Any]] = (),
+    max_bytes: int = 2500,
+) -> dict[str, Any]:
+    """Assemble a bounded <=2.5KB AST caller-risk & related-conflict card for focus files."""
+    risks: list[dict[str, Any]] = []
+    chains: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+    if derived_context is not None and hasattr(derived_context, "chain_of_recall"):
+        from .derived_context import analyze_contract_risk
+
+        for ref in focus_files:
+            for item in analyze_contract_risk(derived_context, source_ref=ref, depth=2, max_nodes=8):
+                tgt = item.get("target_node") or {}
+                tid = str(tgt.get("id") or "")
+                if not tid or tid in seen_targets:
+                    continue
+                seen_targets.add(tid)
+                risks.append({
+                    "target_id": tid,
+                    "symbol": str(tgt.get("label") or tid),
+                    "kind": str(tgt.get("kind") or ""),
+                    "source_ref": str(tgt.get("source_ref") or ref),
+                    "risk_level": str(item.get("risk_level") or "low"),
+                    "affected_count": int(item.get("affected_count") or 0),
+                    "callers": [
+                        str(node.get("label") or node.get("id") or "")
+                        for node in (item.get("affected_nodes") or [])[:6]
+                    ],
+                })
+        chains = [
+            {
+                "symbol": str(c.get("symbol") or ""),
+                "source_ref": str(c.get("source_ref") or ""),
+                "upstream_callers": [str(u.get("label") or "") for u in (c.get("upstream_callers") or [])[:4]],
+                "downstream_dependencies": [str(d.get("label") or "") for d in (c.get("downstream_dependencies") or [])[:4]],
+            }
+            for c in derived_context.chain_of_recall(source_refs=set(focus_files))[:6]
+        ]
+
+    tokens = {tok.casefold() for ref in focus_files for tok in (ref, ref.rsplit("/", 1)[-1])}
+    related_proposals = [
+        p for p in pending_proposals
+        if any(tok in f"{p.get('short_title', '')} {p.get('id', '')}".casefold() for tok in tokens)
+    ][:4]
+    related_conflicts = [
+        c for c in compact_conflicts
+        if any(tok in f"{c.get('subject_key', '')} {c.get('summary', '')}".casefold() for tok in tokens)
+    ][:3]
+
+    card: dict[str, Any] = {
+        "focus_files": focus_files,
+        "contract_risks": risks[:8],
+        "chains": chains,
+        "related_proposals": related_proposals,
+        "related_conflicts": related_conflicts,
+        "truncated": False,
+    }
+    while len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        card["truncated"] = True
+        if card["chains"]:
+            card["chains"].pop()
+        elif card["related_proposals"]:
+            card["related_proposals"].pop()
+        elif card["related_conflicts"]:
+            card["related_conflicts"].pop()
+        elif len(card["contract_risks"]) > 1:
+            card["contract_risks"].pop()
+        else:
+            break
+    return card
+
+
 def build_compact_project_context(
     context: ProjectContext,
     state: dict[str, Any] | None = None,
     events: list[Any] | None = None,
+    *,
+    since_etag: str | None = None,
+    focus_files: list[str] | tuple[str, ...] | None = None,
+    derived_context: Any = None,
 ) -> dict[str, Any]:
     """Produce an Inline & Spill compact context representation with strict baseline isolation."""
     state = state or {}
@@ -160,16 +258,19 @@ def build_compact_project_context(
     accepted = [fact for fact in team_facts if fact.get("status") == "accepted"][:5]
     accepted_subjects = {fact.get("subject_key") for fact in accepted if fact.get("subject_key")}
 
-    compact_accepted = [
-        {
+    compact_accepted = []
+    for fact in accepted:
+        entry = {
             "id": fact.get("id"),
             "kind": fact.get("kind"),
             "subject_key": fact.get("subject_key"),
             "short_title": fact.get("short_title") or summarize_node_title(fact.get("value") or fact.get("quote") or "", max_chars=22),
             "summary": str(fact.get("value") or fact.get("quote") or "")[:50],
         }
-        for fact in accepted
-    ]
+        source_state = fact.get("source_state")
+        if isinstance(source_state, dict) and source_state.get("status") in {"replaced", "superseded", "unavailable"}:
+            entry["source_stale"] = True
+        compact_accepted.append(entry)
 
     # 2b. Inline: Active Unconfirmed Proposals & Open Pitfalls (anti-drift guardrails)
     pending_proposals = []
@@ -263,9 +364,10 @@ def build_compact_project_context(
             meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
             exit_code = ev.get("exit_code") if "exit_code" in ev else meta.get("exit_code")
             upper_head = content_str[:300].upper()
+            upper_tail = content_str[-600:].upper() if len(content_str) > 300 else ""
             is_high_signal = (
                 (kind in {"test_result", "command_execution"} and exit_code not in (None, 0))
-                or any(marker in upper_head for marker in ("FAILED", "TRACEBACK", "ERROR:"))
+                or any(marker in upper_head or marker in upper_tail for marker in ("FAILED", "TRACEBACK", "ERROR:"))
             )
             spill_entry = {
                 "id": ev_id,
@@ -335,24 +437,78 @@ def build_compact_project_context(
         ),
     }
 
-    return {
+    project_name = str((state.get("project") or {}).get("name") or "")
+    prefix_digest_input = json.dumps(
+        {
+            "project_id": context.project_id,
+            "project_name": project_name,
+            "core_goal": core_goal,
+            "core_goal_status": core_goal_status,
+            "accepted_facts": compact_accepted,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    prefix_etag = "ctx-" + sha256(prefix_digest_input).hexdigest()[:16]
+
+    norm_focus = _normalize_focus_files(focus_files)
+    surgical_context = (
+        _build_surgical_focus_card(
+            norm_focus,
+            state,
+            derived_context,
+            pending_proposals=pending_proposals,
+            compact_conflicts=compact_conflicts,
+        )
+        if norm_focus
+        else None
+    )
+
+    if isinstance(since_etag, str) and since_etag.strip() and since_etag.strip() == prefix_etag:
+        delta_payload: dict[str, Any] = {
+            **({"next_consensus": next_summary} if next_summary else {}),
+            "pending_proposals": pending_proposals,
+            "open_pitfalls": open_pitfalls,
+            "conflicts": compact_conflicts,
+            "spills": spills,
+            "inline": inline_data,
+            "nudge_lines": nudge_lines,
+        }
+        response: dict[str, Any] = {
+            "schema_version": context.schema_version,
+            "project_id": context.project_id,
+            "project_path": context.project_path,
+            "unchanged_prefix": True,
+            "prefix_etag": prefix_etag,
+            "delta": delta_payload,
+        }
+        if surgical_context is not None:
+            response["surgical_context"] = surgical_context
+        return response
+
+    result_payload: dict[str, Any] = {
         "schema_version": context.schema_version,
         "project_id": context.project_id,
         "project_path": context.project_path,
         "member_id": context.member_id,
         "session_id": context.session_id,
         "agent": context.agent,
-        "inline": inline_data,
-        "spills": spills,
+        "prefix_etag": prefix_etag,
         "core_goal": core_goal,
         "core_goal_status": core_goal_status,
         "accepted_facts": compact_accepted,
-        "pending_proposals": pending_proposals,
-        "open_pitfalls": open_pitfalls,
         "conflicts": compact_conflicts,
         "entities": entities,
+        "open_pitfalls": open_pitfalls,
+        "pending_proposals": pending_proposals,
+        "spills": spills,
+        "inline": inline_data,
         "nudge_lines": nudge_lines,
     }
+    if surgical_context is not None:
+        result_payload["surgical_context"] = surgical_context
+    return result_payload
 
 
 @dataclass(frozen=True)

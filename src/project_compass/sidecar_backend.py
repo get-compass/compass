@@ -10,18 +10,12 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from .cli import _review_callback
 from .host_adapter import _LIVE_SERVER_FILENAME, parse_workspace_uri
-from .local_plugin import cold_start_bootstrap_workspace
-from .onboarding import load_workspace_derived_context
-from .project_refresh import ProjectRescan
-from .project_scan_job import ProjectScanJob
-from .project_workspace import ProjectWorkspace
-from .sample_data import sample_events
-from .transcript_watcher import AutoTranscriptIntake, infer_primary_human_member
-from .web_server import DashboardHTTPServer, create_dashboard_server
+
+if TYPE_CHECKING:
+    from .web_server import DashboardHTTPServer
 
 
 def build_sidecar_server(
@@ -39,6 +33,9 @@ def build_sidecar_server(
     if not resolved.exists() or not resolved.is_dir():
         raise ValueError(f"project directory does not exist: {resolved}")
     if os.environ.get("SAMPLE_MODE", "").strip().lower() == "true":
+        from .sample_data import sample_events
+        from .web_server import create_dashboard_server
+
         return create_dashboard_server(
             sample_events(),
             host=host,
@@ -48,37 +45,44 @@ def build_sidecar_server(
             sidecar_internal_secret=sidecar_internal_secret,
             activity_callback=activity_callback,
         )
+    from .web_server import _load_workspace_bundle, create_dashboard_server, load_dashboard_state_cache_from_paths
+
     ws_root = Path(workspace_root).expanduser().resolve() if workspace_root else (resolved / ".project-memory")
-    ws = ProjectWorkspace(ws_root, resolved)
-    if ws.exists():
-        events, confirmed, history, fact_reviews = ws.load_full_state()
-    else:
-        events, _ = cold_start_bootstrap_workspace(ws)
-        confirmed, history, fact_reviews = ws.load_review_state() if ws.exists() else ([], [], [])
-    review_cb, confirmed, history, fact_reviews = _review_callback(
+    if defer_intake:
+        cached_snapshot = load_dashboard_state_cache_from_paths(ws_root, resolved)
+        if cached_snapshot is not None:
+            server = create_dashboard_server(
+                [],
+                host=host,
+                port=int(port),
+                project_path=str(resolved),
+                intake_status={
+                    "enabled": True,
+                    "channel": "antigravity",
+                    "syncing": True,
+                    "updated": False,
+                },
+                sample_mode=False,
+                workspace_root=ws_root,
+                sidecar_internal_secret=sidecar_internal_secret,
+                activity_callback=activity_callback,
+                initial_cached_snapshot=cached_snapshot,
+            )
+            server._deferred_hydration_workspace = (ws_root, str(resolved))
+            return server
+
+    bundle = _load_workspace_bundle(ws_root, resolved, defer_initial_bind=defer_intake)
+    events = bundle["events"]
+    review_cb, confirmed, history, fact_reviews = bundle["_review_callback_fn"](
         events,
-        ws,
+        bundle["ws"],
         str(resolved),
-        confirmed,
-        history,
-        fact_reviews,
+        bundle["confirmed"],
+        bundle["history"],
+        bundle["fact_reviews"],
     )
-    rescan_helper = ProjectRescan(ws, events, extract_docs=True)
-    human_member = infer_primary_human_member(events, history)
-    auto_intake = AutoTranscriptIntake(
-        resolved,
-        ws,
-        member_id=human_member,
-        initial_events=events,
-        include_tools=True,
-        defer_initial_bind=defer_intake,
-    )
-    initial_intake_status = (
-        dict(auto_intake._last_status)
-        if defer_intake
-        else auto_intake.initial_status(events)
-    )
-    derived_ctx = load_workspace_derived_context(ws)
+    auto_intake = bundle["auto_intake"]
+    rescan_helper = bundle["rescan_helper"]
     server = create_dashboard_server(
         events,
         host=host,
@@ -89,12 +93,11 @@ def build_sidecar_server(
         fact_reviews=fact_reviews,
         review_callback=review_cb,
         refresh_callback=lambda: auto_intake.sync(events, min_interval_sec=0.0),
-        intake_status=initial_intake_status,
+        intake_status=bundle["initial_intake_status"],
         sample_mode=False,
         rescan_callback=rescan_helper.refresh,
         workspace_root=ws_root,
-        project_scan_job=ProjectScanJob(ws_root),
-        derived_context=derived_ctx,
+        derived_context=bundle["derived_ctx"],
         auto_doc_sync=rescan_helper.sync_if_docs_changed,
         auto_transcript_sync=lambda: auto_intake.sync(events, min_interval_sec=1.5),
         pre_transcript_discover=auto_intake.pre_discover,
@@ -179,9 +182,13 @@ def main(argv: list[str] | None = None) -> int:
         watcher = threading.Thread(target=watch_parent_stdin, daemon=True)
         watcher.start()
         print(json.dumps({"port": actual_port, "pid": os.getpid()}), flush=True)
-        initial_auto_intake = getattr(server, "_initial_auto_intake", None)
-        if not server.sample_mode and initial_auto_intake is not None and server.dashboard_project_path:
-            server.start_deferred_intake_sync(initial_auto_intake, server.dashboard_project_path)
+        deferred_hydration = getattr(server, "_deferred_hydration_workspace", None)
+        if not server.sample_mode and deferred_hydration is not None:
+            server.start_deferred_hydration_and_intake(*deferred_hydration)
+        else:
+            initial_auto_intake = getattr(server, "_initial_auto_intake", None)
+            if not server.sample_mode and initial_auto_intake is not None and server.dashboard_project_path:
+                server.start_deferred_intake_sync(initial_auto_intake, server.dashboard_project_path)
         try:
             server.serve_forever()
         finally:

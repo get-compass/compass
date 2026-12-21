@@ -550,11 +550,19 @@ class LocalPluginAdapter:
         if not isinstance(params, dict):
             raise ValueError("plugin params must be an object")
         if method == "project.context":
-            if not params.get("refresh") and self._cached_context is not None:
+            since_etag = params.get("since_etag") or params.get("context_etag")
+            focus_files = params.get("focus_files")
+            has_custom_args = bool(since_etag or focus_files)
+            if not has_custom_args and not params.get("refresh") and self._cached_context is not None:
                 return self._cached_context
             try:
                 state = self._get("/api/agent/state")
-                compact = build_compact_project_context(self.context, state)
+                compact = build_compact_project_context(
+                    self.context,
+                    state,
+                    since_etag=since_etag,
+                    focus_files=focus_files,
+                )
                 if "priority_dispatches" in state:
                     compact["priority_dispatches"] = list(state.get("priority_dispatches") or [])
             except Exception:
@@ -563,10 +571,13 @@ class LocalPluginAdapter:
                         member_id=self.context.member_id,
                         session_id=self.context.session_id,
                         agent=self.context.agent,
+                        since_etag=since_etag,
+                        focus_files=focus_files,
                     )
                 else:
                     compact = self.context.to_dict()
-            self._cached_context = compact
+            if not has_custom_args:
+                self._cached_context = compact
             return compact
         if method == "workbench.open":
             project_id = params.get("project_id") or self.context.project_id
@@ -838,8 +849,10 @@ class WorkspaceMCPAdapter:
         return self._inbox, self._client
 
     def _load_full_state(self) -> tuple[list, dict, list, list]:
-        events = self.workspace.load() if self.workspace.exists() else []
-        confirmed, history, fact_reviews = self.workspace.load_review_state() if self.workspace.exists() else ([], [], [])
+        if self.workspace.exists():
+            events, confirmed, history, fact_reviews = self.workspace.load_full_state()
+        else:
+            events, confirmed, history, fact_reviews = ([], [], [], [])
         state = build_dashboard_state(
             events,
             project_path=str(self.workspace.project_path),
@@ -855,16 +868,28 @@ class WorkspaceMCPAdapter:
         if not isinstance(params, dict):
             raise ValueError("plugin params must be an object")
         if method == "project.context":
+            since_etag = params.get("since_etag") or params.get("context_etag")
+            focus_files = params.get("focus_files")
+            has_custom_args = bool(since_etag or focus_files)
             cur_sig = self.workspace.state_stat_signature() if self.workspace.exists() else None
-            if not params.get("refresh") and self._cached_context is not None and cur_sig == self._cached_signature:
+            if not has_custom_args and not params.get("refresh") and self._cached_context is not None and cur_sig == self._cached_signature:
                 return self._cached_context
+            derived_ctx = None
+            if focus_files:
+                from .onboarding import load_workspace_derived_context
+
+                derived_ctx = load_workspace_derived_context(self.workspace) if self.workspace.exists() else None
             compact = self.workspace.compact_context(
                 member_id=self.context.member_id,
                 session_id=self.context.session_id,
                 agent=self.context.agent,
+                since_etag=since_etag,
+                focus_files=focus_files,
+                derived_context=derived_ctx,
             )
-            self._cached_context = compact
-            self._cached_signature = self.workspace.state_stat_signature() if self.workspace.exists() else None
+            if not has_custom_args:
+                self._cached_context = compact
+                self._cached_signature = self.workspace.state_stat_signature() if self.workspace.exists() else None
             return compact
         if method == "evidence.append":
             envelope = params.get("event")
@@ -890,6 +915,57 @@ class WorkspaceMCPAdapter:
             unknown = set(query.scopes) - self.STATE_SCOPES
             if unknown:
                 raise ValueError("unsupported state query scope")
+            from .investigator import _extract_evidence_target_id
+            from .evidence_linking import command_context, _classification, _preview
+
+            target_id = _extract_evidence_target_id(query.question)
+            if target_id and hasattr(self.workspace, "load_event_by_id") and self.workspace.exists():
+                direct_ev = self.workspace.load_event_by_id(target_id)
+                if direct_ev is not None:
+                    cmd_ctx = command_context(direct_ev)
+                    preview_src = (
+                        (cmd_ctx.get("command_preview", "") + "\n" + direct_ev.content)
+                        if direct_ev.kind == "command_execution"
+                        else direct_ev.content
+                    )
+                    meta = direct_ev.metadata if isinstance(direct_ev.metadata, dict) else {}
+                    catalog_entry = {
+                        "id": direct_ev.id,
+                        "kind": direct_ev.kind,
+                        "author": direct_ev.author,
+                        "observed_at": direct_ev.observed_at.isoformat(),
+                        "source_ref": meta.get("source_ref"),
+                        "content_preview": _preview(preview_src),
+                        "candidate_fact_ids": [],
+                        "confirmed_fact_ids": [],
+                        "classification": _classification(direct_ev),
+                        **cmd_ctx,
+                    }
+                    mini_state = {
+                        "project": {
+                            "name": self.workspace.project_path.name,
+                            "path": str(self.workspace.project_path),
+                            "project_id": self.context.project_id,
+                        },
+                        "state_version": None,
+                        "team": {"facts": [], "evidence_ids": [direct_ev.id]},
+                        "personal": {
+                            self.context.member_id: {
+                                "member_id": self.context.member_id,
+                                "facts": [],
+                                "evidence_ids": [direct_ev.id],
+                            }
+                        },
+                        "evidence": [catalog_entry],
+                        "candidate_relations": [],
+                        "confirmed_relations": [],
+                    }
+                    answer = investigate([direct_ev], query.question, current_member=self.context.member_id)
+                    answer_dict = answer.to_dict() if hasattr(answer, "to_dict") else answer
+                    result = LocalPluginAdapter._project_state(self, mini_state, query)
+                    result["answer"] = LocalPluginAdapter._structure_answer(answer_dict, mini_state, query)
+                    result["investigation_stats"] = {"fast_path": "o1_direct_lookup"}
+                    return result
             events, state, confirmed, fact_reviews = self._load_full_state()
             answer = investigate(
                 events,
