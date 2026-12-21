@@ -38,12 +38,44 @@ def _clean_id_list(ids: list[str] | tuple[str, ...] | None) -> list[str]:
     if not ids:
         return []
     out: list[str] = []
+    seen: set[str] = set()
     for raw in ids:
-        if isinstance(raw, str) and raw.strip():
-            out.append(raw.strip()[:128])
+        if isinstance(raw, str):
+            item = raw.strip()[:128]
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
         if len(out) >= 16:
             break
     return out
+
+
+def _exact_exit_code(ev: EvidenceEvent) -> int | None:
+    """Return an integer exit code only; explicitly reject bool (since bool subclasses int)."""
+    if not isinstance(ev.metadata, dict):
+        return None
+    code = ev.metadata.get("exit_code")
+    return code if type(code) is int else None
+
+
+_DOC_ONLY_SUFFIXES = (".md", ".markdown", ".txt", ".rst")
+
+
+def _is_code_file_change_event(ev: EvidenceEvent) -> bool:
+    meta_files = ev.metadata.get("files") if isinstance(ev.metadata, dict) else None
+    if isinstance(meta_files, (list, tuple)) and meta_files:
+        for raw in meta_files:
+            if isinstance(raw, str) and raw.strip():
+                if not raw.strip().lower().endswith(_DOC_ONLY_SUFFIXES):
+                    return True
+        return False
+    return ev.kind == "file_change"
+
+
+def _is_execution_event(ev: EvidenceEvent) -> bool:
+    return ev.kind in {"test_result", "command_execution"} or (
+        ev.kind in {"tool_call", "tool_result"} and _exact_exit_code(ev) is not None
+    )
 
 
 def _is_truthy_env(name: str) -> bool:
@@ -162,11 +194,7 @@ def evaluate_completion_gate(
     events_by_id = {ev.id: ev for ev in public_events}
 
     # 1. Inspect execution / modification evidence
-    verification_events = [
-        ev for ev in public_events
-        if ev.kind in {"test_result", "command_execution"}
-        or (ev.kind in {"tool_call", "tool_result"} and isinstance(ev.metadata, dict) and isinstance(ev.metadata.get("exit_code"), int))
-    ]
+    verification_events = [ev for ev in public_events if _is_execution_event(ev)]
     file_change_events = [
         ev for ev in public_events
         if ev.kind == "file_change"
@@ -176,9 +204,62 @@ def evaluate_completion_gate(
     blockers: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
 
-    has_execution_proof = bool(test_ids) or any(
-        (isinstance(ev.metadata, dict) and ev.metadata.get("exit_code") == 0) or ev.kind == "test_result"
-        for ev in verification_events
+    explicit_ids_provided = test_evidence_ids is not None
+    raw_ids_non_empty = bool(test_evidence_ids)
+    missing_test_ids: list[str] = []
+    non_execution_test_ids: list[str] = []
+    missing_exit_code_ids: list[str] = []
+    explicit_failed_codes: list[int] = []
+    passed_explicit_ids: list[str] = []
+
+    if test_ids:
+        for tid in test_ids:
+            ev = events_by_id.get(tid)
+            if ev is None:
+                missing_test_ids.append(tid)
+                continue
+            if not _is_execution_event(ev):
+                non_execution_test_ids.append(tid)
+                continue
+            code = _exact_exit_code(ev)
+            if code is None:
+                missing_exit_code_ids.append(tid)
+                continue
+            if code != 0:
+                explicit_failed_codes.append(code)
+            else:
+                passed_explicit_ids.append(tid)
+
+    if (
+        (raw_ids_non_empty and not test_ids)
+        or missing_test_ids
+        or non_execution_test_ids
+        or missing_exit_code_ids
+    ):
+        reasons: list[str] = []
+        if raw_ids_non_empty and not test_ids:
+            reasons.append("传入的测试编号全是空白或无效文本")
+        if missing_test_ids:
+            reasons.append(f"账本中查不到：{', '.join(missing_test_ids[:5])}")
+        if non_execution_test_ids:
+            reasons.append(f"不是测试或命令执行记录：{', '.join(non_execution_test_ids[:5])}")
+        if missing_exit_code_ids:
+            reasons.append(f"缺少明确的整数退出码：{', '.join(missing_exit_code_ids[:5])}")
+        blockers.append({
+            "code": "invalid_test_evidence_ids",
+            "message": "提供的测试编号无法证明测试真的跑过（" + "；".join(reasons) + "）。",
+        })
+
+    explicit_proof_valid = (
+        bool(passed_explicit_ids)
+        and not missing_test_ids
+        and not non_execution_test_ids
+        and not missing_exit_code_ids
+        and not explicit_failed_codes
+    )
+    passed_ledger_verifications = [ev for ev in verification_events if _exact_exit_code(ev) == 0]
+    has_execution_proof = explicit_proof_valid or (
+        not explicit_ids_provided and bool(passed_ledger_verifications)
     )
     has_diff_proof = bool(files) or bool(file_change_events)
 
@@ -189,26 +270,36 @@ def evaluate_completion_gate(
         })
 
     # Inspect explicit test_evidence_ids or latest verification record for non-zero exit codes
-    latest_failed = None
-    for tid in test_ids:
-        ev = events_by_id.get(tid)
-        if ev is not None and isinstance(ev.metadata, dict):
-            code = ev.metadata.get("exit_code")
-            if isinstance(code, int) and code != 0:
-                latest_failed = code
-                break
-    if latest_failed is None and verification_events:
-        latest_ver = sorted(verification_events, key=lambda ev: (ev.observed_at.isoformat(), ev.id))[-1]
-        if isinstance(latest_ver.metadata, dict):
-            code = latest_ver.metadata.get("exit_code")
-            if isinstance(code, int) and code != 0:
-                latest_failed = code
+    latest_failed: int | None = explicit_failed_codes[0] if explicit_failed_codes else None
+    if latest_failed is None and not explicit_ids_provided and verification_events:
+        test_only_events = [ev for ev in verification_events if ev.kind == "test_result"]
+        pool = test_only_events if test_only_events else verification_events
+        latest_ver = sorted(pool, key=lambda ev: (ev.observed_at.isoformat(), ev.id))[-1]
+        code = _exact_exit_code(latest_ver)
+        if code is not None and code != 0:
+            latest_failed = code
 
     if latest_failed is not None:
         blockers.append({
             "code": "latest_verification_failed",
             "message": f"最近一次校验或测试失败（退出码 {latest_failed}），请先修复并通过复测后再宣称完工。",
         })
+
+    # Ensure passing verification is not older than the latest code file change (docs-only changes exempt)
+    passed_events = (
+        [events_by_id[tid] for tid in passed_explicit_ids]
+        if explicit_proof_valid
+        else ([] if explicit_ids_provided else passed_ledger_verifications)
+    )
+    code_change_events = [ev for ev in file_change_events if _is_code_file_change_event(ev)]
+    if passed_events and code_change_events:
+        latest_pass_ts = max(ev.observed_at for ev in passed_events)
+        latest_code_ts = max(ev.observed_at for ev in code_change_events)
+        if latest_code_ts > latest_pass_ts:
+            blockers.append({
+                "code": "verification_older_than_code_change",
+                "message": "通过的测试记录早于最近一次代码改动，请在改完代码后重新跑一次测试再汇报完工。",
+            })
 
     # 2. Check open pitfalls (uncompleted tasks & unverified assumptions) and unconfirmed proposals
     accepted_facts = [f for f in team_facts if f.get("status") == "accepted"]

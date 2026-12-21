@@ -34,7 +34,20 @@
 
 ---
 
-## ⚡ 30 秒先看效果（零配置，不改你的任何代码）
+> [!IMPORTANT]
+> **2026-12-21 主干方向已切换为 Compass v2（极简跨会话黑匣子底稿）**
+> - **核心变化**：停止常驻大看板默认投入，主干聚焦于**零侵入、跨 Antigravity / Codex 会话自动留底 + SQLite FTS5 中文全文搜索 + `compass-recap` 复盘口令**（底稿存 `~/.compass/projects/<sha1>/`，不污染目标仓库 `git status`）。
+> - **快速体验**：
+>   ```bash
+>   python -m project_compass.v2_ledger sync "<你的项目路径>"
+>   python -m project_compass.v2_ledger brief "<你的项目路径>" --days 7
+>   python -m project_compass.v2_ledger search "<你的项目路径>" "关键词"
+>   ```
+> - **旧版存档**：原 v1.7.1 实时可视化大看板完整保留在 `archive/v1-dashboard` 分支与 `v1.7.1` 标签；可视化能力将在底稿实测跑稳后继续演进。详见 [docs/COMPASS_V2_PAIN_POINTS_AND_2DAY_EVAL_2026-12-21.md](docs/COMPASS_V2_PAIN_POINTS_AND_2DAY_EVAL_2026-12-21.md)。
+
+---
+
+## ⚡ 30 秒先看效果（旧版 v1.7.1 归档看板参考）
 
 装好 Python 3.10+ 即可用内置示范项目（**「个人播客笔记与剪藏小工具」**）直接打开可视化看板体验：
 
