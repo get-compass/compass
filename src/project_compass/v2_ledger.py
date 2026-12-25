@@ -37,6 +37,13 @@ _IGNORE_WALK_DIRS = frozenset({
 })
 _MAX_ENTRY_CHARS = 2000
 _AGY_HEAD_SCAN_BYTES = 512 * 1024
+_AGY_WS_HDR_RE = re.compile(r"\[agy-fast startup snapshot\]\s*Workspace:\s*([^\r\n]+)", re.IGNORECASE)
+_AGY_ACTIVE_WS_RE = re.compile(r"Active Workspaces:\s*(?:\r?\n)+\s*-\s*([^\r\n]+)", re.IGNORECASE)
+_CMD_ABS_PATH_RE = re.compile(r"""([A-Za-z]:[\\/][^"'\s;<>|,`]+|/(?:Users|home|var|tmp|opt|workspace|workspaces|repo|repos|mnt)/[^"'\s;<>|,`]+)""")
+_INTERNAL_PATH_MARKERS = ("/.gemini/", "/.compass/", "/.codex/")
+_TOOL_PATH_KEYS = frozenset({"path", "cwd", "directory", "targetdir", "target_dir"})
+_BRIEF_DEFAULT_MAX_CHARS = 4600
+_BRIEF_DEFAULT_MAX_SESSIONS = 8
 # Single-line secret patterns only (never match \r or \n so line pointers stay exact).
 _SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -102,9 +109,8 @@ def _entry_id(tool: str, session_id: str, line_no: int, role: str, text: str) ->
     return f"{tool[:3]}-{session_id[:8]}-L{line_no}-{role[0]}-{digest}"
 
 
-def _build_agy_match_needles(project_path: Path) -> tuple[list[bytes], list[bytes]]:
+def _build_agy_match_needles(project_path: Path) -> list[bytes]:
     resolved = str(project_path.resolve()).replace("\\", "/").rstrip("/")
-    leaf = project_path.resolve().name.strip()
     full_variants: set[bytes] = set()
     for sep in ("/", "\\", "\\\\"):
         v = resolved.replace("/", sep).casefold()
@@ -114,11 +120,104 @@ def _build_agy_match_needles(project_path: Path) -> tuple[list[bytes], list[byte
         rest_enc = url_quote(resolved[2:], safe="/")
         drive = resolved[0].casefold()
         full_variants.add(f"{drive}%3a{rest_enc}".casefold().encode("utf-8"))
-    leaf_variants: set[bytes] = set()
-    if leaf:
-        leaf_variants.add(leaf.casefold().encode("utf-8"))
-        leaf_variants.add(url_quote(leaf, safe="").casefold().encode("utf-8"))
-    return sorted(full_variants, key=len, reverse=True), sorted(leaf_variants, key=len, reverse=True)
+    return sorted(full_variants, key=len, reverse=True)
+
+
+def _norm_candidate_path(raw: str) -> str:
+    cleaned = raw.strip().strip("\"'").replace("\\\\", "\\").replace("\\", "/").rstrip("/")
+    return cleaned.casefold()
+
+
+def _looks_like_abs_path(norm_path: str) -> bool:
+    if len(norm_path) >= 3 and norm_path[1] == ":" and norm_path[2] == "/":
+        return True
+    if norm_path.startswith("/") and norm_path.count("/") >= 2:
+        return True
+    return False
+
+
+def _is_internal_tool_path(norm_path: str, project_key: str) -> bool:
+    if norm_path == project_key or norm_path.startswith(project_key + "/"):
+        return False
+    padded = norm_path if norm_path.endswith("/") else norm_path + "/"
+    return any(marker in padded for marker in _INTERNAL_PATH_MARKERS)
+
+
+def _unwrap_arg_value(val: Any) -> Any:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped and stripped[0] in ('"', "[", "{"):
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                return val
+    return val
+
+
+def _extract_tool_call_paths(obj: dict[str, Any]) -> list[str]:
+    tcs = obj.get("tool_calls")
+    if not isinstance(tcs, list):
+        return []
+    out: list[str] = []
+
+    def _walk(node: Any, key_hint: str = "") -> None:
+        val = _unwrap_arg_value(node)
+        if isinstance(val, dict):
+            for k, v in val.items():
+                k_low = str(k).casefold()
+                if k_low in _TOOL_PATH_KEYS:
+                    _walk(v, "path")
+                elif k_low == "paths":
+                    _walk(v, "paths")
+                elif k_low == "edits":
+                    _walk(v, "edits")
+                elif k_low == "queries":
+                    _walk(v, "queries")
+                elif k_low == "commandline":
+                    _walk(v, "command")
+                elif key_hint in ("edits", "queries") and k_low in _TOOL_PATH_KEYS:
+                    _walk(v, "path")
+        elif isinstance(val, list):
+            for item in val:
+                if key_hint == "paths" and isinstance(item, str):
+                    out.append(item)
+                else:
+                    _walk(item, key_hint)
+        elif isinstance(val, str):
+            if key_hint == "path":
+                out.append(val)
+            elif key_hint == "command":
+                for m in _CMD_ABS_PATH_RE.finditer(val):
+                    cand = m.group(1)
+                    if "project_compass.v2_ledger" not in cand:
+                        out.append(cand)
+
+    for tc in tcs:
+        if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+            _walk(tc["args"])
+    return out
+
+
+def _extract_workspace_header(head_text: str) -> str | None:
+    m = _AGY_WS_HDR_RE.search(head_text)
+    if m:
+        ws = m.group(1).strip().strip("\"'")
+        if ws:
+            return ws
+    m2 = _AGY_ACTIVE_WS_RE.search(head_text)
+    if m2:
+        ws = m2.group(1).strip().strip("\"'")
+        if ws:
+            return ws
+    return None
+
+
+def _strip_internal_path_segments(low_text: str) -> str:
+    return re.sub(
+        r"[a-z]:[\\/][^\s\"'<>|,;]*[\\/]\.(?:gemini|compass|codex)[\\/][^\s\"'<>|,;]*",
+        " ",
+        low_text,
+    )
 
 
 def _extract_agy_text(obj: dict[str, Any]) -> tuple[str, str] | None:
@@ -162,7 +261,7 @@ def _extract_codex_text(obj: dict[str, Any]) -> tuple[str, str] | None:
     return role, txt
 
 
-def _agy_matches_project(path: Path, full_needles: list[bytes], leaf_needles: list[bytes]) -> bool:
+def _agy_matches_project(path: Path, project_path: Path, full_needles: list[bytes]) -> bool:
     try:
         with path.open("rb") as fh:
             head = fh.read(_AGY_HEAD_SCAN_BYTES)
@@ -178,12 +277,49 @@ def _agy_matches_project(path: Path, full_needles: list[bytes], leaf_needles: li
         return False
     if b'"USER_EXPLICIT"' not in head:
         return False
-    low = head.lower()
-    full_hits = sum(low.count(n) for n in full_needles)
-    if full_hits >= 2:
-        return True
-    leaf_hits = sum(low.count(n) for n in leaf_needles)
-    return leaf_hits >= 5
+
+    project_key = normalize_path_key(project_path)
+    head_text = head.decode("utf-8", errors="replace")
+
+    # Layer 1: explicit workspace header (highest precedence; veto foreign workspace immediately).
+    ws_hdr = _extract_workspace_header(head_text)
+    if ws_hdr:
+        ws_key = _norm_candidate_path(ws_hdr)
+        if _looks_like_abs_path(ws_key):
+            return ws_key == project_key or ws_key.startswith(project_key + "/")
+
+    # Layer 2: real tool-call path voting (ignores ~/.gemini, ~/.compass, ~/.codex to prevent self-reference).
+    target_votes = 0
+    other_votes = 0
+    for raw_ln in head_text.splitlines():
+        if '"tool_calls"' not in raw_ln:
+            continue
+        try:
+            obj = json.loads(raw_ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for cand in _extract_tool_call_paths(obj):
+            norm = _norm_candidate_path(cand)
+            if not _looks_like_abs_path(norm):
+                continue
+            if _is_internal_tool_path(norm, project_key):
+                continue
+            if norm == project_key or norm.startswith(project_key + "/"):
+                target_votes += 1
+            else:
+                other_votes += 1
+
+    if target_votes >= 1:
+        return target_votes >= other_votes
+    if other_votes >= 2:
+        return False
+
+    # Layer 3: fallback for headerless, toolless logs — full resolved path only (no short leaf guessing).
+    cleaned_low = _strip_internal_path_segments(head_text.lower()).encode("utf-8", errors="replace")
+    full_hits = sum(cleaned_low.count(n) for n in full_needles)
+    return full_hits >= 2
 
 
 def _codex_matches_project(path: Path, project_key: str) -> tuple[bool, str]:
@@ -218,7 +354,7 @@ def _discover_sources(
 ) -> list[tuple[str, str, Path]]:
     found: list[tuple[str, str, Path]] = []
     project_key = normalize_path_key(project_path)
-    full_needles, leaf_needles = _build_agy_match_needles(project_path)
+    full_needles = _build_agy_match_needles(project_path)
 
     agy_root = brain_dir if brain_dir is not None else (Path.home() / ".gemini" / "antigravity" / "brain")
     if agy_root.is_dir():
@@ -227,7 +363,7 @@ def _discover_sources(
                 continue
             for rel in (Path(".system_generated") / "logs" / "transcript.jsonl", Path("transcript.jsonl")):
                 cand = sub / rel
-                if cand.is_file() and _agy_matches_project(cand, full_needles, leaf_needles):
+                if cand.is_file() and _agy_matches_project(cand, project_path, full_needles):
                     found.append(("antigravity", sub.name, cand))
                     break
 
@@ -504,6 +640,7 @@ def sync_project(
     *,
     brain_dir: str | Path | None = None,
     codex_dir: str | Path | None = None,
+    rebuild: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     proj = Path(project_path).expanduser().resolve()
@@ -514,6 +651,20 @@ def sync_project(
     db_path = store_dir / "index.sqlite"
 
     meta = _load_json(meta_path, {"project_path": str(proj), "project_name": proj.name, "cursors": {}})
+    if rebuild:
+        preserved_ignored = list(meta.get("ignored_sessions") or [])
+        meta = {
+            "project_path": str(proj),
+            "project_name": proj.name,
+            "cursors": {},
+        }
+        if preserved_ignored:
+            meta["ignored_sessions"] = preserved_ignored
+        if ledger_path.exists():
+            ledger_path.unlink()
+        if db_path.exists():
+            db_path.unlink()
+
     cursors: dict[str, Any] = dict(meta.get("cursors") or {})
     sources = _discover_sources(
         proj,
@@ -754,14 +905,54 @@ def search_entries(project_path: str | Path, query: str, *, limit: int = 10) -> 
     ]
 
 
-def read_source_ref(source_ref: str) -> dict[str, Any]:
+def _resolve_short_source_ref(ref_left: str, project_path: str | Path | None = None) -> Path | None:
+    target = ref_left.strip().casefold()
+    if len(target) < 4:
+        return None
+    meta_files: list[Path] = []
+    if project_path is not None:
+        meta_files.append(project_store_dir(project_path) / "meta.json")
+    else:
+        projects_root = compass_home() / "projects"
+        if projects_root.is_dir():
+            meta_files.extend(sorted(projects_root.glob("*/meta.json")))
+    matches: list[Path] = []
+    seen: set[str] = set()
+    for mf in meta_files:
+        meta = _load_json(mf, {})
+        cursors = meta.get("cursors") if isinstance(meta, dict) else None
+        if not isinstance(cursors, dict):
+            continue
+        for raw_src, cur in cursors.items():
+            if not isinstance(cur, dict):
+                continue
+            sid = str(cur.get("session_id") or "").strip().casefold()
+            if not sid:
+                continue
+            if sid == target or sid.startswith(target):
+                if raw_src not in seen:
+                    seen.add(raw_src)
+                    p = Path(raw_src)
+                    if p.is_file():
+                        matches.append(p)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return matches[0]
+    return None
+
+
+def read_source_ref(source_ref: str, project_path: str | Path | None = None) -> dict[str, Any]:
     if "#L" not in source_ref:
-        raise ValueError(f"source_ref 必须形如 <path>#L<line>：{source_ref}")
+        raise ValueError(f"source_ref 必须形如 <path>#L<line> 或 <8位会话ID>#L<line>：{source_ref}")
     raw_path, raw_line = source_ref.rsplit("#L", 1)
     line_no = int(raw_line)
     fp = Path(raw_path)
     if not fp.is_file():
-        raise FileNotFoundError(f"找不到原始日志：{fp}")
+        resolved = _resolve_short_source_ref(raw_path, project_path=project_path)
+        if resolved is None:
+            raise FileNotFoundError(f"找不到原始日志（支持完整路径或会话ID前缀）：{source_ref}")
+        fp = resolved
     target_line = ""
     with fp.open("r", encoding="utf-8", errors="replace") as fh:
         for idx, ln in enumerate(fh, 1):
@@ -785,46 +976,95 @@ def read_source_ref(source_ref: str) -> dict[str, Any]:
     }
 
 
-def _format_brief_text(brief: dict[str, Any]) -> str:
+def _short_source_ref(session_id: str, source_ref: str) -> str:
+    short_id = session_id[:8]
+    if "#L" in source_ref:
+        _, raw_line = source_ref.rsplit("#L", 1)
+        return f"{short_id}#L{raw_line}"
+    return short_id
+
+
+def _compact_one_line(text: str, limit: int) -> str:
+    one = re.sub(r"\s+", " ", text).strip()
+    if len(one) <= limit:
+        return one
+    return one[:limit].rstrip() + "…"
+
+
+def _format_brief_text(brief: dict[str, Any], *, max_chars: int = _BRIEF_DEFAULT_MAX_CHARS) -> str:
     lines: list[str] = [
         f"# Compass v2 底稿简报 · {Path(brief['project_path']).name}",
         f"近 {brief.get('days', 7)} 天活跃会话：{brief.get('total_active_sessions', 0)} 个（展示最新 {len(brief.get('sessions', []))} 个）",
     ]
     ws = brief.get("workspace") or {}
     if ws.get("is_git"):
-        dirs = "、".join(f"{d['dir']}({d['count']})" for d in (ws.get("dirty_dirs") or [])[:6])
+        dirs = "、".join(f"{d['dir']}({d['count']})" for d in (ws.get("dirty_dirs") or [])[:5])
         lines.append(f"分支：{ws.get('branch') or '未知'} · 未提交改动：{ws.get('dirty_count', 0)} 项（{dirs or '无'}）")
         if ws.get("recent_commits"):
-            lines.append("最近提交：" + " | ".join(ws["recent_commits"][:3]))
+            lines.append("最近提交：" + " | ".join(ws["recent_commits"][:2]))
     elif ws.get("recent_modified"):
         lines.append("非 Git 目录，按文件修改时间列出最近变动。")
 
     if ws.get("recent_modified"):
-        lines.append("最近修改文件（前 8）：" + "、".join(f"{x['path']}({x['mtime']})" for x in ws["recent_modified"][:8]))
+        lines.append("最近修改（前 5）：" + "、".join(f"{x['path']}({x['mtime']})" for x in ws["recent_modified"][:5]))
 
-    lines.append("")
-    for s in brief.get("sessions") or []:
-        lines.append(f"## [{s['tool']}] {s['session_id']} ({s['first_ts'][:16]} ~ {s['last_ts'][:16]} · 人{s['user_turns']}/AI{s['assistant_turns']})")
-        if s.get("first_user"):
-            lines.append(f"- 开局诉求：{s['first_user']['text']}  [{s['first_user']['source_ref']}]")
-        for u in (s.get("recent_users") or []):
-            if s.get("first_user") and u["source_ref"] == s["first_user"]["source_ref"]:
-                continue
-            lines.append(f"- 近期诉求：{u['text']}  [{u['source_ref']}]")
-        if s.get("latest_assistant"):
-            lines.append(f"- 最新回复：{s['latest_assistant']['text']}  [{s['latest_assistant']['source_ref']}]")
-        lines.append("")
     ignored_count = int(brief.get("ignored_count") or 0)
+    footer_lines: list[str] = []
     if ignored_count > 0:
         short_ids = "、".join(str(x)[:8] for x in (brief.get("ignored_sessions") or []))
-        lines.append(
+        footer_lines.append(
             f"注：已隐藏 {ignored_count} 个杂项会话（{short_ids}），"
             f'如需恢复可运行 python -m project_compass.v2_ledger unignore "{brief["project_path"]}" <会话ID>。'
         )
+    footer_budget = sum(len(x) + 1 for x in footer_lines) + 80
+    body_budget = max(800, int(max_chars) - footer_budget)
+    used_chars = sum(len(x) + 1 for x in lines)
+
+    sessions = brief.get("sessions") or []
+    omitted = 0
+    lines.append("")
+    used_chars += 1
+    for idx, s in enumerate(sessions):
+        block: list[str] = [
+            f"## [{s['tool']}] {s['session_id'][:8]} ({s['first_ts'][:16]} ~ {s['last_ts'][:16]} · 人{s['user_turns']}/AI{s['assistant_turns']})"
+        ]
+        if s.get("first_user"):
+            ref = _short_source_ref(s["session_id"], s["first_user"]["source_ref"])
+            block.append(f"- 开局：{_compact_one_line(s['first_user']['text'], 90)}  [{ref}]")
+        recent_users = s.get("recent_users") or []
+        if recent_users:
+            last_u = recent_users[-1]
+            if not s.get("first_user") or last_u["source_ref"] != s["first_user"]["source_ref"]:
+                ref = _short_source_ref(s["session_id"], last_u["source_ref"])
+                block.append(f"- 近期：{_compact_one_line(last_u['text'], 90)}  [{ref}]")
+        if s.get("latest_assistant"):
+            ref = _short_source_ref(s["session_id"], s["latest_assistant"]["source_ref"])
+            block.append(f"- 结论：{_compact_one_line(s['latest_assistant']['text'], 120)}  [{ref}]")
+        block.append("")
+        block_cost = sum(len(x) + 1 for x in block)
+        if idx > 0 and used_chars + block_cost > body_budget:
+            omitted = len(sessions) - idx
+            break
+        lines.extend(block)
+        used_chars += block_cost
+
+    if omitted > 0:
+        lines.append(f"…（其余 {omitted} 个较早会话已折叠，可用 search 或 --max-sessions 查看）")
+    lines.extend(footer_lines)
     return "\n".join(lines).strip()
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Compass v2 minimal ledger CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -832,11 +1072,12 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("project_path")
     p_sync.add_argument("--brain-dir", default=None)
     p_sync.add_argument("--codex-dir", default=None)
+    p_sync.add_argument("--rebuild", action="store_true", help="Reset cursors and rebuild ledger from scratch while keeping ignored_sessions")
 
     p_brief = sub.add_parser("brief", help="Output cross-session brief for review")
     p_brief.add_argument("project_path")
     p_brief.add_argument("--days", type=int, default=7)
-    p_brief.add_argument("--max-sessions", type=int, default=12)
+    p_brief.add_argument("--max-sessions", type=int, default=_BRIEF_DEFAULT_MAX_SESSIONS)
     p_brief.add_argument("--json", action="store_true")
 
     p_search = sub.add_parser("search", help="Search ledger via SQLite FTS5 trigram / LIKE")
@@ -844,8 +1085,9 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("query")
     p_search.add_argument("--limit", type=int, default=10)
 
-    p_ref = sub.add_parser("read-ref", help="Read full untruncated record at <path>#L<line>")
+    p_ref = sub.add_parser("read-ref", help="Read full untruncated record at <path>#L<line> or <sessionPrefix>#L<line>")
     p_ref.add_argument("source_ref")
+    p_ref.add_argument("--project", default=None, help="Optional project path to scope short session ID lookup")
 
     p_ign = sub.add_parser("ignore", help="Hide an off-topic session from brief output")
     p_ign.add_argument("project_path")
@@ -857,7 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "sync":
-        out = sync_project(args.project_path, brain_dir=args.brain_dir, codex_dir=args.codex_dir)
+        out = sync_project(args.project_path, brain_dir=args.brain_dir, codex_dir=args.codex_dir, rebuild=args.rebuild)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "brief":
@@ -868,7 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(search_entries(args.project_path, args.query, limit=args.limit), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "read-ref":
-        print(json.dumps(read_source_ref(args.source_ref), ensure_ascii=False, indent=2))
+        print(json.dumps(read_source_ref(args.source_ref, project_path=args.project), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "ignore":
         print(json.dumps(ignore_session(args.project_path, args.session_id), ensure_ascii=False, indent=2))

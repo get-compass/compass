@@ -14,6 +14,7 @@ from project_compass.v2_ledger import (
     _format_brief_text,
     build_brief,
     ignore_session,
+    main as v2_main,
     project_store_dir,
     read_source_ref,
     rebuild_index,
@@ -190,6 +191,138 @@ class TestV2Ledger(unittest.TestCase):
         brief_restored = build_brief(self.project, days=7)
         self.assertEqual(brief_restored["total_active_sessions"], 2)
         self.assertEqual(brief_restored["ignored_count"], 0)
+
+    def test_workspace_header_veto_and_tool_path_voting(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        other_proj = self.root / "别的项目"
+        other_proj.mkdir(parents=True, exist_ok=True)
+        compass_proj = self.root / "compass"
+        compass_proj.mkdir(parents=True, exist_ok=True)
+        fake_plugin_skill = self.root / ".gemini" / "config" / "plugins" / "compass" / "skills" / "compass-recap" / "SKILL.md"
+        fake_compass_store = self.root / ".compass" / "projects" / "abc123" / "ledger.jsonl"
+
+        # 1. Explicit foreign Workspace header mentioning target project 20 times -> VETOED
+        s_foreign_hdr = self.brain / "foreign-hdr-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(s_foreign_hdr, [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": f"顺便聊一下 {self.project} " * 20},
+            {"step_index": 2, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "created_at": now, "content": f"[agy-fast startup snapshot] Workspace: {other_proj}\n"},
+        ])
+
+        # 2. Explicit matching Workspace header -> INCLUDED
+        s_match_hdr = self.brain / "match-hdr-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(s_match_hdr, [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": "开始工作"},
+            {"step_index": 2, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "created_at": now, "content": f"[agy-fast startup snapshot] Workspace: {self.project}\n"},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": now, "content": "好的"},
+        ])
+
+        # 3. Headerless session with double-encoded tool_calls touching other_proj + .gemini/compass skill
+        s_tool_other = self.brain / "tool-other-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(s_tool_other, [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": "帮我看看 compass 复盘 compass compass compass compass compass"},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": now, "tool_calls": [
+                {"name": "read_file", "args": {"Path": json.dumps(str(fake_plugin_skill), ensure_ascii=False)}},
+                {"name": "read_file", "args": {"Path": json.dumps(str(other_proj / "app.py"), ensure_ascii=False)}},
+                {"name": "read_file", "args": {"Path": json.dumps(str(other_proj / "main.py"), ensure_ascii=False)}},
+                {"name": "run_command", "args": {"CommandLine": json.dumps(f'type "{fake_compass_store}"', ensure_ascii=False)}},
+            ]},
+        ])
+
+        # 4. Headerless session with tool_calls touching self.project + compass-recap skill -> ONLY self.project, NOT compass
+        s_tool_target = self.brain / "tool-target-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(s_tool_target, [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": "执行 /compass-recap " * 6},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": now, "tool_calls": [
+                {"name": "read_file", "args": {"Path": json.dumps(str(fake_plugin_skill), ensure_ascii=False)}},
+                {"name": "read_file", "args": {"Path": json.dumps(str(self.project / "scene.py"), ensure_ascii=False)}},
+            ]},
+        ])
+
+        # 5. Headerless, toolless session mentioning leaf name 15 times -> EXCLUDED (no leaf guessing)
+        s_leaf_only = self.brain / "leaf-only-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(s_leaf_only, [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": "测试漫剧 " * 15},
+        ])
+
+        sync_target = sync_project(self.project, brain_dir=self.brain, codex_dir=self.codex)
+        self.assertEqual(sync_target["agy_sessions"], 2)
+        target_sids = {s["session_id"] for s in build_brief(self.project, days=7)["sessions"]}
+        self.assertEqual(target_sids, {"match-hdr-1", "tool-target-1"})
+
+        sync_compass = sync_project(compass_proj, brain_dir=self.brain, codex_dir=self.codex)
+        self.assertEqual(sync_compass["agy_sessions"], 0)
+
+    def test_sync_rebuild_purges_stale_leaks_and_preserves_ignored(self) -> None:
+        self._seed_logs()
+        sync_project(self.project, brain_dir=self.brain, codex_dir=self.codex)
+        ignore_session(self.project, "cdx-")
+
+        store_dir = project_store_dir(self.project)
+        ledger_path = store_dir / "ledger.jsonl"
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": "ant-stale999-L1-u-deadbeef",
+                "session_id": "stale999-0000-0000-0000-000000000000",
+                "tool": "antigravity",
+                "role": "user",
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "step_index": 1,
+                "text": "我是被旧规则误吸进来的脏会话",
+                "source_ref": "fake#L1",
+            }, ensure_ascii=False) + "\n")
+
+        rebuilt = sync_project(self.project, brain_dir=self.brain, codex_dir=self.codex, rebuild=True)
+        self.assertEqual(rebuilt["total_entries"], 4)
+        self.assertEqual(search_entries(self.project, "脏会话"), [])
+        brief = build_brief(self.project, days=7)
+        self.assertEqual(brief["ignored_count"], 1)
+        self.assertEqual(brief["total_active_sessions"], 1)
+
+    def test_compact_brief_under_5kb_and_short_ref_lookup(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        proj_str = str(self.project)
+        long_msg = "这是非常长的历史回复内容。" * 80
+        for idx in range(12):
+            sid = f"abcd{idx:04d}-1111-2222-3333-444455556666"
+            log = self.brain / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            _write_jsonl(log, [
+                {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": f"开局问题 {idx}：{long_msg}"},
+                {"step_index": 2, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "created_at": now, "content": f"[agy-fast startup snapshot] Workspace: {proj_str}\n"},
+                {"step_index": 3, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": now, "content": f"追问 {idx}：{long_msg}"},
+                {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": now, "content": f"回复 {idx}：{long_msg}"},
+            ])
+        sync_project(self.project, brain_dir=self.brain, codex_dir=self.codex)
+        brief = build_brief(self.project, days=7, max_sessions=12)
+        rendered = _format_brief_text(brief)
+        self.assertLessEqual(len(rendered), 5000)
+        self.assertNotIn("transcript.jsonl", rendered)
+        self.assertIn("abcd0000#L1", rendered)
+
+        scoped = read_source_ref("abcd0000#L4", project_path=self.project)
+        self.assertIn("回复 0：", scoped["text"])
+        self.assertGreater(len(scoped["text"]), 500)
+
+        global_lookup = read_source_ref("abcd0000#L1")
+        self.assertIn("开局问题 0：", global_lookup["text"])
+
+    def test_cli_utf8_brief_and_short_ref(self) -> None:
+        self._seed_logs()
+        self.assertEqual(v2_main(["sync", str(self.project), "--brain-dir", str(self.brain), "--codex-dir", str(self.codex)]), 0)
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = v2_main(["brief", str(self.project), "--days", "7"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Compass v2 底稿简报", out)
+        self.assertLessEqual(len(out), 5000)
+
+        buf_ref = io.StringIO()
+        with redirect_stdout(buf_ref):
+            rc_ref = v2_main(["read-ref", "sess-ok#L3", "--project", str(self.project)])
+        self.assertEqual(rc_ref, 0)
+        self.assertIn("补充细节。", buf_ref.getvalue())
 
 
 if __name__ == "__main__":
